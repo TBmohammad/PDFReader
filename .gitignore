@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.tmp
+.DS_Store
+state.json
+comments.json
+ai.json
+*.log

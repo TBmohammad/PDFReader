@@ -1,0 +1,2109 @@
+import * as pdfjsLib from '/vendor/pdfjs/pdf.min.mjs';
+import { getStroke } from '/vendor/perfect-freehand.mjs';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+
+const PEN_COLORS = ['#ef4444', '#3b82f6', '#111827', '#10b981', '#a855f7'];
+const HIGHLIGHT_COLORS = ['#fde047', '#86efac', '#f9a8d4', '#93c5fd', '#fdba74'];
+const FILTERS = ['normal', 'warm', 'dark'];
+const FILTER_LABELS = { normal: 'Normal', warm: 'Warm (reading)', dark: 'Dark (night)' };
+
+// ---------- Native bridge (WebKitGTK 6.0) ----------
+function postNative(payload) {
+  try {
+    if (window.webkit?.messageHandlers?.pdfreader) {
+      window.webkit.messageHandlers.pdfreader.postMessage(JSON.stringify(payload));
+    }
+  } catch (_) {}
+}
+
+// ---------- App State ----------
+const urlParams = new URLSearchParams(window.location.search);
+const SLOT = parseInt(urlParams.get('slot') || '1', 10) || 1;
+const INITIAL_FILE = urlParams.get('file') || '';
+
+let prefs = {
+  theme: 'dark',
+  accent: 'en-GB',
+  pageFilter: 'normal',
+  autoSpeak: false,
+};
+
+let currentFile = null; // { id, path, name, url }
+let pdfDoc = null;
+let numPages = 0;
+let basePageDims = []; // [{width, height}] at scale 1 (populated lazily; default page 1)
+let pageWrappers = []; // index = pageNum - 1
+let pageStates = new Map(); // pageNum -> { renderedScale, renderTask, pdfCanvas, textLayer, drawCanvas }
+let currentPage = 1;
+let zoomMode = 'fit-width'; // 'fit-width' | 'custom'
+let currentScale = 1.25;
+let pageObserver = null;
+let thumbObserver = null;
+let thumbsBuilt = false;
+let saveTimer = null;
+let resizeTimer = null;
+let zoomRenderTimer = null;
+let scrollRaf = 0;
+let isRestoring = false;
+
+// Temporary drawing state (in-memory only, lost on close)
+let activeTool = 'select'; // 'select' | 'highlight' | 'pen' | 'eraser'
+let penColor = PEN_COLORS[0];
+let highlightColor = HIGHLIGHT_COLORS[0];
+let strokeSize = 4;
+let neatPen = true;
+let inkPen = true;
+let strokesByPage = new Map(); // pageNum -> [{ tool, color, width, points: [{x,y}] }]
+let undoStack = [];
+let redoStack = [];
+let isDrawing = false;
+let activeStroke = null;
+let activeDrawPage = null;
+
+// Comments / Essay notes (persisted per PDF in comments.json)
+let comments = []; // [{ id, page, x, y, task, text, targetBand, review, updatedAt }]
+let activeCommentId = null;
+let commentSaveTimer = null;
+
+// Popover state
+let selectedText = '';
+let popRequestSeq = 0;
+let aiConfig = { baseUrl: '', model: '', reasoningEffort: '', hasApiKey: false };
+
+// Timer state
+let timerMode = 'stopwatch'; // 'stopwatch' | 'countdown'
+let timerSeconds = 0;
+let timerInitial = 0;
+let timerInterval = null;
+
+// ---------- DOM Refs ----------
+const $ = (id) => document.getElementById(id);
+const elToolbar = $('toolbar');
+const elWelcome = $('welcome');
+const elRecentSection = $('recent-section');
+const elRecentList = $('recent-list');
+const elSidebar = $('sidebar');
+const elThumbList = $('thumb-list');
+const elViewer = $('viewer-container');
+const elPages = $('pages-container');
+const elPageInput = $('page-input');
+const elPageCount = $('page-count');
+const elDrawOptions = $('draw-options');
+const elSwatches = $('color-swatches');
+const elStrokeSize = $('stroke-size');
+const elBtnNeatPen = $('btn-neat-pen');
+const elBtnInkPen = $('btn-ink-pen');
+const elBtnUndo = $('btn-undo');
+const elBtnRedo = $('btn-redo');
+const elBtnZoomFit = $('btn-zoom-fit');
+const elBtnAccent = $('btn-accent');
+const elBtnFilter = $('btn-filter');
+const elBtnSidebar = $('btn-sidebar');
+const elBtnTimer = $('btn-timer');
+const elTimerDisplay = $('timer-display');
+const elTimerMenu = $('timer-menu');
+const elPopover = $('pronounce-popover');
+const elPopWord = $('pop-word');
+const elPopPhonetic = $('pop-phonetic');
+const elPopDefWrap = $('pop-def-wrap');
+const elPopPos = $('pop-pos');
+const elPopDef = $('pop-def');
+const elPopFa = $('pop-fa');
+const elPopAiResult = $('pop-ai-result');
+const elPopAiModel = $('pop-ai-model');
+const elBtnAiSpeak = $('btn-ai-speak');
+const elBtnAiCopy = $('btn-ai-copy');
+const elPopAiEn = $('pop-ai-en');
+const elPopAiNote = $('pop-ai-note');
+const elPopAiFa = $('pop-ai-fa');
+const elPopAiBar = $('pop-ai-bar');
+const elBtnAiExplain = $('btn-ai-explain');
+const elBtnAiLabel = $('btn-ai-label');
+const elPopAiError = $('pop-ai-error');
+const elSettingsModal = $('settings-modal');
+const elAiKeyInput = $('ai-key-input');
+const elAiKeyStatus = $('ai-key-status');
+const elBtnClearKey = $('btn-clear-key');
+const elAiUrlInput = $('ai-url-input');
+const elAiModelInput = $('ai-model-input');
+const elAiEffortInput = $('ai-effort-input');
+const elCommentModal = $('comment-modal');
+const elCommentTitle = $('comment-modal-title');
+const elCommentWC = $('comment-word-count');
+const elCommentTask = $('comment-task-input');
+const elCommentText = $('comment-text-input');
+const elCommentBand = $('comment-band-select');
+const elBtnCommentReview = $('btn-comment-review');
+const elBtnCommentReviewLabel = $('btn-comment-review-label');
+const elCommentReviewError = $('comment-review-error');
+const elCommentReview = $('comment-review');
+const elRevBandBadge = $('rev-band-badge');
+const elRevModelBadge = $('rev-model-badge');
+const elRevSummaryEn = $('rev-summary-en');
+const elRevSummaryFa = $('rev-summary-fa');
+const elRevGrammarSec = $('rev-grammar-sec');
+const elRevGrammarList = $('rev-grammar-list');
+const elRevTipsSec = $('rev-tips-sec');
+const elRevTipsTitle = $('rev-tips-title');
+const elRevTipsList = $('rev-tips-list');
+const elRevTipsFaList = $('rev-tips-fa-list');
+const elRevUpgradedSec = $('rev-upgraded-sec');
+const elRevUpgradedTitle = $('rev-upgraded-title');
+const elRevUpgradedText = $('rev-upgraded-text');
+const elBtnRevSpeak = $('btn-rev-speak');
+const elCommentSaveHint = $('comment-save-hint');
+const elPopUk = $('pop-speak-uk');
+const elPopUs = $('pop-speak-us');
+const elPopSlow = $('pop-speak-slow');
+const elToast = $('toast');
+
+let toastTimer = null;
+function showToast(msg, ms = 1800) {
+  elToast.textContent = msg;
+  elToast.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => elToast.classList.add('hidden'), ms);
+}
+
+// ---------- Preferences ----------
+function applyTheme(theme) {
+  prefs.theme = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', prefs.theme);
+  postNative({ action: 'set_theme', theme: prefs.theme });
+}
+
+function applyAccent(accent) {
+  prefs.accent = accent === 'en-US' ? 'en-US' : 'en-GB';
+  elBtnAccent.textContent = prefs.accent === 'en-GB' ? 'UK' : 'US';
+}
+
+function applyFilter(filter) {
+  prefs.pageFilter = FILTERS.includes(filter) ? filter : 'normal';
+  elPages.classList.remove('filter-normal', 'filter-warm', 'filter-dark');
+  elPages.classList.add(`filter-${prefs.pageFilter}`);
+}
+
+function savePrefs() {
+  fetch('/api/prefs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(prefs),
+  }).catch(() => {});
+}
+
+// ---------- Recent Files ----------
+function renderRecents(recents) {
+  if (!recents || !recents.length) {
+    elRecentSection.classList.add('hidden');
+    elRecentList.innerHTML = '';
+    return;
+  }
+  elRecentSection.classList.remove('hidden');
+  elRecentList.innerHTML = '';
+
+  for (const item of recents) {
+    const li = document.createElement('li');
+    li.className = 'recent-item';
+
+    const p1 = item.slots?.['1']?.page;
+    const p2 = item.slots?.['2']?.page;
+    const metaParts = [];
+    if (p1) metaParts.push(`Win 1: p. ${p1}`);
+    if (p2) metaParts.push(`Win 2: p. ${p2}`);
+    const metaText = metaParts.length ? metaParts.join('  •  ') : 'Recently opened';
+
+    const ico = document.createElement('div');
+    ico.className = 'recent-ico';
+    ico.textContent = 'PDF';
+
+    const info = document.createElement('div');
+    info.className = 'recent-info';
+    info.innerHTML = `
+      <div class="recent-name" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</div>
+      <div class="recent-meta">${escapeHtml(metaText)}</div>
+    `;
+
+    const actions = document.createElement('div');
+    actions.className = 'recent-actions';
+
+    const dualBtn = document.createElement('button');
+    dualBtn.className = 'recent-dual-btn';
+    dualBtn.textContent = '2 Windows';
+    dualBtn.title = 'Open in two windows (e.g. questions + answers)';
+    dualBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      postNative({ action: 'open_dual', path: item.path });
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.className = 'recent-del-btn';
+    delBtn.title = 'Remove from recent files';
+    delBtn.innerHTML = '✕';
+    delBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const res = await fetch('/api/recent/remove', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: item.path }),
+      });
+      const data = await res.json();
+      renderRecents(data.recent);
+    });
+
+    actions.append(dualBtn, delBtn);
+    li.append(ico, info, actions);
+    li.addEventListener('click', () => openPdf(item.path, SLOT));
+    elRecentList.appendChild(li);
+  }
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+// ---------- State Persistence ----------
+function getStatePayload() {
+  if (!currentFile) return null;
+  const wrapper = pageWrappers[currentPage - 1];
+  let scrollRatio = 0;
+  if (wrapper && wrapper.offsetHeight > 0) {
+    const offset = elViewer.scrollTop - wrapper.offsetTop + 20;
+    scrollRatio = Math.max(0, Math.min(1, offset / wrapper.offsetHeight));
+  }
+  return {
+    path: currentFile.path,
+    slot: SLOT,
+    page: currentPage,
+    zoom: zoomMode === 'fit-width' ? 'fit-width' : Number(currentScale.toFixed(3)),
+    scrollRatio,
+  };
+}
+
+function scheduleSaveState() {
+  if (!currentFile || isRestoring) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    const payload = getStatePayload();
+    if (!payload) return;
+    fetch('/api/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }, 400);
+}
+
+function flushSaveState() {
+  const payload = getStatePayload();
+  if (!payload) return;
+  try {
+    navigator.sendBeacon('/api/state', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+  } catch (_) {}
+}
+
+window.addEventListener('pagehide', flushSaveState);
+window.addEventListener('beforeunload', flushSaveState);
+
+// ---------- PDF Loading & Virtualized Rendering ----------
+function computeFitWidthScale(pageWidth) {
+  const avail = Math.max(320, elViewer.clientWidth - 56);
+  return Math.max(0.4, Math.min(3.0, avail / pageWidth));
+}
+
+function updateZoomLabel() {
+  elBtnZoomFit.textContent = zoomMode === 'fit-width'
+    ? 'Fit'
+    : `${Math.round(currentScale * 100)}%`;
+}
+
+async function openPdf(path, slot = SLOT) {
+  hidePopover();
+  if (currentFile) flushSaveState();
+
+  try {
+    const res = await fetch(`/api/file-info?path=${encodeURIComponent(path)}&slot=${slot}`);
+    if (!res.ok) {
+      showToast('PDF file not found');
+      return;
+    }
+    const info = await res.json();
+    currentFile = info;
+
+    // Reset temporary drawings & stacks
+    strokesByPage.clear();
+    undoStack = [];
+    redoStack = [];
+    updateUndoRedoButtons();
+    comments = [];
+    activeCommentId = null;
+    loadComments(info.path);
+
+    // Update UI chrome
+    elWelcome.classList.add('hidden');
+    elToolbar.classList.remove('hidden');
+    elViewer.classList.remove('hidden');
+    elViewer.setAttribute('data-tool', activeTool);
+
+    const subtitle = SLOT > 1 ? `Window ${SLOT} • Temp ink` : 'Temp ink';
+    postNative({ action: 'set_title', title: info.name, subtitle, path: info.path });
+
+    // Load PDF via PDF.js (range requests enabled by backend)
+    if (pdfDoc) {
+      try { await pdfDoc.destroy(); } catch (_) {}
+      pdfDoc = null;
+    }
+
+    const loadingTask = pdfjsLib.getDocument({
+      url: info.url,
+      rangeChunkSize: 262144,
+      disableAutoFetch: true,
+      disableStream: true,
+    });
+    pdfDoc = await loadingTask.promise;
+    numPages = pdfDoc.numPages;
+    elPageCount.textContent = String(numPages);
+    elPageInput.max = String(numPages);
+
+    // Get first page dims as default placeholder ratio
+    const firstPage = await pdfDoc.getPage(1);
+    const vp1 = firstPage.getViewport({ scale: 1 });
+    basePageDims = Array.from({ length: numPages }, () => ({ width: vp1.width, height: vp1.height }));
+
+    // Determine initial zoom
+    const saved = info.state || { page: 1, zoom: 'fit-width', scrollRatio: 0 };
+    if (saved.zoom === 'fit-width' || typeof saved.zoom !== 'number') {
+      zoomMode = 'fit-width';
+      currentScale = computeFitWidthScale(vp1.width);
+    } else {
+      zoomMode = 'custom';
+      currentScale = Math.max(0.4, Math.min(3.5, saved.zoom));
+    }
+    updateZoomLabel();
+
+    buildPagePlaceholders();
+    thumbsBuilt = false;
+    elThumbList.innerHTML = '';
+    if (!elSidebar.classList.contains('hidden')) {
+      buildThumbnails();
+    }
+
+    // Restore page position
+    isRestoring = true;
+    const targetPage = Math.max(1, Math.min(numPages, saved.page || 1));
+    scrollToPage(targetPage, saved.scrollRatio || 0, true);
+    setTimeout(() => { isRestoring = false; }, 350);
+
+    if (targetPage > 1) {
+      showToast(`Resumed at page ${targetPage}`);
+    }
+  } catch (err) {
+    console.error(err);
+    showToast('Failed to open PDF file');
+  }
+}
+
+window.__pdfReaderOpenFile = ({ path, slot }) => openPdf(path, slot || SLOT);
+
+function buildPagePlaceholders() {
+  if (pageObserver) pageObserver.disconnect();
+  for (const [p, st] of pageStates.entries()) {
+    releasePageState(p, st);
+  }
+  pageStates.clear();
+  pageWrappers = [];
+  elPages.innerHTML = '';
+
+  const frag = document.createDocumentFragment();
+  for (let i = 1; i <= numPages; i++) {
+    const dim = basePageDims[i - 1];
+    const w = Math.round(dim.width * currentScale);
+    const h = Math.round(dim.height * currentScale);
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'page-wrapper';
+    wrapper.dataset.page = String(i);
+    wrapper.style.width = `${w}px`;
+    wrapper.style.height = `${h}px`;
+    wrapper.style.setProperty('--scale-factor', String(currentScale));
+
+    const ph = document.createElement('div');
+    ph.className = 'page-placeholder-num';
+    ph.textContent = String(i);
+    wrapper.appendChild(ph);
+
+    pageWrappers.push(wrapper);
+    frag.appendChild(wrapper);
+  }
+  elPages.appendChild(frag);
+
+  pageObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        const p = parseInt(entry.target.dataset.page, 10);
+        if (entry.isIntersecting) {
+          renderPage(p);
+        }
+      }
+      evictDistantPages();
+    },
+    { root: elViewer, rootMargin: '450px 0px' }
+  );
+  for (const w of pageWrappers) pageObserver.observe(w);
+}
+
+async function renderPage(pageNum) {
+  if (!pdfDoc || pageNum < 1 || pageNum > numPages) return;
+  const wrapper = pageWrappers[pageNum - 1];
+  if (!wrapper) return;
+
+  const scale = currentScale;
+  const existing = pageStates.get(pageNum);
+  if (existing && Math.abs(existing.renderedScale - scale) < 0.001) return;
+  if (existing?.renderTask) {
+    try { existing.renderTask.cancel(); } catch (_) {}
+  }
+
+  const stateObj = { renderedScale: -1, renderTask: null, pdfCanvas: null, textLayer: null, drawCanvas: null };
+  pageStates.set(pageNum, stateObj);
+
+  try {
+    const page = await pdfDoc.getPage(pageNum);
+    if (pageStates.get(pageNum) !== stateObj) return;
+
+    const baseVp = page.getViewport({ scale: 1 });
+    basePageDims[pageNum - 1] = { width: baseVp.width, height: baseVp.height };
+
+    const viewport = page.getViewport({ scale });
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = Math.round(viewport.width);
+    const cssH = Math.round(viewport.height);
+
+    wrapper.style.width = `${cssW}px`;
+    wrapper.style.height = `${cssH}px`;
+    wrapper.style.setProperty('--scale-factor', String(scale));
+
+    // Render onto a fresh offscreen canvas first to avoid white flicker on zoom/rerender
+    const pdfCanvas = document.createElement('canvas');
+    pdfCanvas.className = 'pdf-canvas';
+    pdfCanvas.width = Math.round(cssW * dpr);
+    pdfCanvas.height = Math.round(cssH * dpr);
+    const ctx = pdfCanvas.getContext('2d', { alpha: false });
+    ctx.scale(dpr, dpr);
+
+    const renderTask = page.render({ canvasContext: ctx, viewport });
+    stateObj.renderTask = renderTask;
+    await renderTask.promise;
+    if (pageStates.get(pageNum) !== stateObj) return;
+
+    const textLayerDiv = document.createElement('div');
+    textLayerDiv.className = 'textLayer';
+    textLayerDiv.style.setProperty('--scale-factor', String(scale));
+
+    const drawCanvas = document.createElement('canvas');
+    drawCanvas.className = 'draw-canvas';
+    drawCanvas.width = Math.round(cssW * dpr);
+    drawCanvas.height = Math.round(cssH * dpr);
+    attachDrawListeners(drawCanvas, pageNum);
+
+    const commentsLayer = document.createElement('div');
+    commentsLayer.className = 'comments-layer';
+
+    // Free previous canvases explicitly so WebKit releases GPU/RAM backing stores immediately
+    for (const oldCanvas of wrapper.querySelectorAll('canvas')) {
+      oldCanvas.width = 0;
+      oldCanvas.height = 0;
+    }
+
+    // Swap finished canvas into DOM atomically (zero flicker)
+    wrapper.replaceChildren(pdfCanvas, textLayerDiv, drawCanvas, commentsLayer);
+    stateObj.pdfCanvas = pdfCanvas;
+    stateObj.textLayer = textLayerDiv;
+    stateObj.drawCanvas = drawCanvas;
+    stateObj.commentsLayer = commentsLayer;
+    stateObj.renderedScale = scale;
+    stateObj.renderTask = null;
+
+    // Draw existing in-memory strokes & comment pins for this page
+    redrawPageStrokes(pageNum);
+    renderPageComments(pageNum);
+
+    // Build TextLayer slightly deferred so visible page paint isn't blocked
+    const textContent = await page.getTextContent();
+    if (pageStates.get(pageNum) !== stateObj) return;
+    const textLayer = new pdfjsLib.TextLayer({
+      textContentSource: textContent,
+      container: textLayerDiv,
+      viewport,
+    });
+    await textLayer.render();
+  } catch (err) {
+    if (err?.name !== 'RenderingCancelledException') {
+      console.error(`renderPage(${pageNum})`, err);
+    }
+  }
+}
+
+function releasePageState(p, st) {
+  if (st.renderTask) {
+    try { st.renderTask.cancel(); } catch (_) {}
+  }
+  if (st.pdfCanvas) {
+    st.pdfCanvas.width = 0;
+    st.pdfCanvas.height = 0;
+  }
+  if (st.drawCanvas) {
+    st.drawCanvas.width = 0;
+    st.drawCanvas.height = 0;
+  }
+  const wrapper = pageWrappers[p - 1];
+  if (wrapper) {
+    wrapper.innerHTML = `<div class="page-placeholder-num">${p}</div>`;
+  }
+}
+
+function evictDistantPages() {
+  if (numPages <= 6) return;
+  for (const [p, st] of pageStates.entries()) {
+    if (Math.abs(p - currentPage) > 3) {
+      releasePageState(p, st);
+      pageStates.delete(p);
+    }
+  }
+}
+
+function updateCurrentPageFromScroll() {
+  if (!numPages || !pageWrappers.length) return;
+  const viewMid = elViewer.scrollTop + elViewer.clientHeight * 0.35;
+  let best = currentPage;
+  let bestDist = Infinity;
+
+  // Binary search approximate start
+  let lo = 0, hi = pageWrappers.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (pageWrappers[mid].offsetTop + pageWrappers[mid].offsetHeight < viewMid) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  for (let i = Math.max(0, lo - 1); i <= Math.min(pageWrappers.length - 1, lo + 1); i++) {
+    const w = pageWrappers[i];
+    const center = w.offsetTop + w.offsetHeight / 2;
+    const dist = Math.abs(center - viewMid);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = i + 1;
+    }
+  }
+
+  if (best !== currentPage) {
+    currentPage = best;
+    elPageInput.value = String(currentPage);
+    highlightActiveThumb();
+    evictDistantPages();
+  }
+  scheduleSaveState();
+}
+
+function scrollToPage(pageNum, ratio = 0, instant = false) {
+  const p = Math.max(1, Math.min(numPages, pageNum));
+  const wrapper = pageWrappers[p - 1];
+  if (!wrapper) return;
+  currentPage = p;
+  elPageInput.value = String(p);
+  const top = Math.max(0, wrapper.offsetTop - 16 + wrapper.offsetHeight * ratio);
+  elViewer.scrollTo({ top, behavior: instant ? 'auto' : 'smooth' });
+  highlightActiveThumb();
+  scheduleSaveState();
+}
+
+function applyZoom(newScale, mode = 'custom') {
+  if (!pdfDoc) return;
+  const clamped = Math.max(0.4, Math.min(3.5, newScale));
+  if (Math.abs(clamped - currentScale) < 0.005 && mode === zoomMode) return;
+
+  // Preserve current page & relative offset
+  const prevPage = currentPage;
+  const prevWrap = pageWrappers[prevPage - 1];
+  let ratio = 0;
+  if (prevWrap && prevWrap.offsetHeight > 0) {
+    ratio = Math.max(0, Math.min(1, (elViewer.scrollTop - prevWrap.offsetTop + 16) / prevWrap.offsetHeight));
+  }
+
+  zoomMode = mode;
+  currentScale = clamped;
+  updateZoomLabel();
+
+  for (let i = 0; i < numPages; i++) {
+    const dim = basePageDims[i];
+    const w = pageWrappers[i];
+    w.style.width = `${Math.round(dim.width * currentScale)}px`;
+    w.style.height = `${Math.round(dim.height * currentScale)}px`;
+    w.style.setProperty('--scale-factor', String(currentScale));
+  }
+
+  scrollToPage(prevPage, ratio, true);
+
+  // Debounce crisp re-rendering so rapid Ctrl+Wheel zoom stays silky smooth (CSS scales instantly)
+  clearTimeout(zoomRenderTimer);
+  zoomRenderTimer = setTimeout(() => {
+    for (let p = Math.max(1, currentPage - 2); p <= Math.min(numPages, currentPage + 2); p++) {
+      renderPage(p);
+    }
+  }, 110);
+  scheduleSaveState();
+}
+
+// ---------- Thumbnails ----------
+function buildThumbnails() {
+  if (thumbsBuilt || !pdfDoc) return;
+  thumbsBuilt = true;
+  if (thumbObserver) thumbObserver.disconnect();
+  elThumbList.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (let i = 1; i <= numPages; i++) {
+    const item = document.createElement('div');
+    item.className = 'thumb-item' + (i === currentPage ? ' active' : '');
+    item.dataset.page = String(i);
+    item.innerHTML = `<div class="thumb-box"></div><div class="thumb-label">${i}</div>`;
+    item.addEventListener('click', () => scrollToPage(i, 0, true));
+    frag.appendChild(item);
+  }
+  elThumbList.appendChild(frag);
+
+  thumbObserver = new IntersectionObserver(
+    async (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const item = entry.target;
+        if (item.dataset.rendered === '1') continue;
+        item.dataset.rendered = '1';
+        const p = parseInt(item.dataset.page, 10);
+        try {
+          const page = await pdfDoc.getPage(p);
+          const vp1 = page.getViewport({ scale: 1 });
+          const scale = 132 / vp1.width;
+          const vp = page.getViewport({ scale });
+          const c = document.createElement('canvas');
+          c.width = Math.round(vp.width);
+          c.height = Math.round(vp.height);
+          const ctx = c.getContext('2d', { alpha: false });
+          await page.render({ canvasContext: ctx, viewport: vp }).promise;
+          const box = item.querySelector('.thumb-box');
+          box.innerHTML = '';
+          box.appendChild(c);
+        } catch (_) {}
+      }
+    },
+    { root: elThumbList, rootMargin: '250px 0px' }
+  );
+
+  for (const child of elThumbList.children) thumbObserver.observe(child);
+}
+
+function highlightActiveThumb() {
+  const prev = elThumbList.querySelector('.thumb-item.active');
+  if (prev) prev.classList.remove('active');
+  const next = elThumbList.children[currentPage - 1];
+  if (next) {
+    next.classList.add('active');
+    if (!elSidebar.classList.contains('hidden')) {
+      next.scrollIntoView({ block: 'nearest' });
+    }
+  }
+}
+
+// ---------- Temporary Drawing (Pen / Highlighter / Eraser) ----------
+function setTool(tool) {
+  activeTool = tool;
+  elViewer.setAttribute('data-tool', tool);
+  document.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tool === tool);
+  });
+  if (tool === 'pen' || tool === 'highlight') {
+    elDrawOptions.classList.remove('hidden');
+    const isPen = tool === 'pen';
+    elBtnNeatPen.classList.toggle('hidden', !isPen);
+    elBtnInkPen.classList.toggle('hidden', !isPen);
+    renderSwatches();
+    hidePopover();
+  } else {
+    elDrawOptions.classList.add('hidden');
+  }
+}
+
+function renderSwatches() {
+  const palette = activeTool === 'highlight' ? HIGHLIGHT_COLORS : PEN_COLORS;
+  const current = activeTool === 'highlight' ? highlightColor : penColor;
+  elSwatches.innerHTML = '';
+  for (const color of palette) {
+    const b = document.createElement('button');
+    b.className = 'swatch' + (color === current ? ' active' : '');
+    b.style.background = color;
+    b.title = color;
+    b.addEventListener('click', () => {
+      if (activeTool === 'highlight') highlightColor = color;
+      else penColor = color;
+      renderSwatches();
+    });
+    elSwatches.appendChild(b);
+  }
+}
+
+function updateUndoRedoButtons() {
+  elBtnUndo.disabled = undoStack.length === 0;
+  elBtnRedo.disabled = redoStack.length === 0;
+}
+
+function getNormPoint(canvas, e) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - rect.left) / rect.width,
+    y: (e.clientY - rect.top) / rect.height,
+    p: typeof e.pressure === 'number' && e.pressure > 0 ? e.pressure : 0.5,
+  };
+}
+
+function attachDrawListeners(canvas, pageNum) {
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (activeTool === 'select') return;
+    e.preventDefault();
+    const pt = getNormPoint(canvas, e);
+
+    if (activeTool === 'comment') {
+      createCommentAt(pageNum, pt.x, pt.y);
+      return;
+    }
+
+    canvas.setPointerCapture(e.pointerId);
+
+    if (activeTool === 'eraser') {
+      isDrawing = true;
+      activeDrawPage = pageNum;
+      eraseAt(pageNum, pt);
+      return;
+    }
+
+    isDrawing = true;
+    activeDrawPage = pageNum;
+    activeStroke = {
+      tool: activeTool,
+      color: activeTool === 'highlight' ? highlightColor : penColor,
+      width: strokeSize,
+      ink: activeTool === 'pen' && inkPen,
+      hasPressure: e.pointerType === 'pen',
+      points: [pt],
+      complete: false,
+    };
+    const arr = strokesByPage.get(pageNum) || [];
+    arr.push(activeStroke);
+    strokesByPage.set(pageNum, arr);
+    redrawPageStrokes(pageNum);
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!isDrawing || activeDrawPage !== pageNum) return;
+    e.preventDefault();
+    const pt = getNormPoint(canvas, e);
+
+    if (activeTool === 'eraser') {
+      eraseAt(pageNum, pt);
+      return;
+    }
+    if (!activeStroke) return;
+    const last = activeStroke.points[activeStroke.points.length - 1];
+    const dx = pt.x - last.x;
+    const dy = pt.y - last.y;
+    if (dx * dx + dy * dy < 0.0000015) return; // skip tiny jitter
+    activeStroke.points.push(pt);
+    if (activeStroke.tool === 'pen' && !activeStroke.ink && activeStroke.points.length >= 2) {
+      // Incremental segment draw for 120fps uniform pen latency
+      drawPenSegment(canvas, activeStroke);
+    } else {
+      redrawPageStrokes(pageNum);
+    }
+  });
+
+  const endDraw = (e) => {
+    if (!isDrawing || activeDrawPage !== pageNum) return;
+    isDrawing = false;
+    try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (activeStroke) {
+      activeStroke.complete = true;
+      if (activeStroke.points.length === 1) {
+        // Make single click draw a visible dot
+        const p0 = activeStroke.points[0];
+        activeStroke.points.push({ x: p0.x + 0.0005, y: p0.y + 0.0005, p: p0.p ?? 0.5 });
+      } else if (activeStroke.tool === 'pen' && neatPen) {
+        activeStroke.points = neatenStrokePoints(activeStroke.points);
+      }
+      if (activeStroke.tool === 'pen' && (neatPen || activeStroke.ink || activeStroke.points.length <= 2)) {
+        redrawPageStrokes(pageNum);
+      }
+      undoStack.push({ type: 'add', pageNum, stroke: activeStroke });
+      redoStack = [];
+      updateUndoRedoButtons();
+      activeStroke = null;
+    }
+    activeDrawPage = null;
+  };
+  canvas.addEventListener('pointerup', endDraw);
+  canvas.addEventListener('pointercancel', endDraw);
+}
+
+function rdpSimplify(pts, epsSq) {
+  if (pts.length <= 2) return pts;
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  let maxDistSq = -1;
+  let index = 0;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const d = distToSegmentSq(pts[i], first, last);
+    if (d > maxDistSq) {
+      maxDistSq = d;
+      index = i;
+    }
+  }
+  if (maxDistSq > epsSq) {
+    const left = rdpSimplify(pts.slice(0, index + 1), epsSq);
+    const right = rdpSimplify(pts.slice(index), epsSq);
+    return left.slice(0, -1).concat(right);
+  }
+  return [first, last];
+}
+
+function neatenStrokePoints(rawPts) {
+  if (!rawPts || rawPts.length <= 3) return rawPts;
+
+  // Preserve tiny dots (e.g. 'i', 'j', periods)
+  let arcLen = 0;
+  for (let i = 1; i < rawPts.length; i++) {
+    arcLen += Math.hypot(rawPts[i].x - rawPts[i - 1].x, rawPts[i].y - rawPts[i - 1].y);
+  }
+  if (arcLen < 0.004) return rawPts;
+
+  // 1. Strip micro-jitter (stair-stepping from mouse/trackpad)
+  const eps = 0.0011;
+  let pts = rdpSimplify(rawPts, eps * eps);
+  if (pts.length <= 2) return pts;
+
+  // 2. Gently straighten nearly-straight strokes (underlines, 't' bars, 'l', 'I')
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  const chord = Math.hypot(last.x - first.x, last.y - first.y);
+  if (chord > 0.012) {
+    let maxD = 0;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const d = Math.sqrt(distToSegmentSq(pts[i], first, last));
+      if (d > maxD) maxD = d;
+    }
+    if (maxD / chord < 0.045) {
+      // Blend slightly toward exact straight line so it stays crisp yet natural
+      return [
+        first,
+        {
+          x: (first.x + last.x) / 2,
+          y: (first.y + last.y) / 2,
+        },
+        last,
+      ];
+    }
+  }
+
+  // 3. Detect intentional sharp corners (e.g. M, W, V, A, E, L, Z, 7) to keep letters crisp
+  const isCorner = (arr, i) => {
+    const a = arr[i - 1], b = arr[i], c = arr[i + 1];
+    const v1x = b.x - a.x, v1y = b.y - a.y;
+    const v2x = c.x - b.x, v2y = c.y - b.y;
+    const m1 = Math.hypot(v1x, v1y);
+    const m2 = Math.hypot(v2x, v2y);
+    if (m1 < 1e-6 || m2 < 1e-6) return false;
+    const cos = (v1x * v2x + v1y * v2y) / (m1 * m2);
+    return cos < 0.3; // turn sharper than ~72 deg
+  };
+
+  const lerpPt = (a, b, t) => ({
+    x: a.x * (1 - t) + b.x * t,
+    y: a.y * (1 - t) + b.y * t,
+    p: (a.p ?? 0.5) * (1 - t) + (b.p ?? 0.5) * t,
+  });
+
+  // 4. Two passes of corner-preserving Chaikin curve smoothing
+  for (let pass = 0; pass < 2; pass++) {
+    const next = [pts[0]];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[i];
+      const p1 = pts[i + 1];
+      const c0 = i > 0 && isCorner(pts, i);
+      const c1 = i + 1 < pts.length - 1 && isCorner(pts, i + 1);
+      if (c0 && c1) {
+        next.push(p1);
+      } else if (c0) {
+        next.push(lerpPt(p0, p1, 0.8));
+      } else if (c1) {
+        next.push(lerpPt(p0, p1, 0.2));
+        next.push(p1);
+      } else {
+        next.push(lerpPt(p0, p1, 0.25));
+        next.push(lerpPt(p0, p1, 0.75));
+      }
+    }
+    next.push(pts[pts.length - 1]);
+    pts = next;
+  }
+
+  return pts;
+}
+
+function distToSegmentSq(p, v, w) {
+  const l2 = (w.x - v.x) ** 2 + (w.y - v.y) ** 2;
+  if (l2 === 0) return (p.x - v.x) ** 2 + (p.y - v.y) ** 2;
+  let t = ((p.x - v.x) * (w.x - v.x) + (p.y - v.y) * (w.y - v.y)) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return (p.x - (v.x + t * (w.x - v.x))) ** 2 + (p.y - (v.y + t * (w.y - v.y))) ** 2;
+}
+
+function eraseAt(pageNum, pt) {
+  const arr = strokesByPage.get(pageNum);
+  if (!arr || !arr.length) return;
+  const threshSq = 0.014 * 0.014;
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const s = arr[i];
+    const pts = s.points;
+    let hit = false;
+    for (let j = 0; j < pts.length - 1; j++) {
+      if (distToSegmentSq(pt, pts[j], pts[j + 1]) <= threshSq) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) {
+      const [removed] = arr.splice(i, 1);
+      undoStack.push({ type: 'remove', pageNum, stroke: removed, index: i });
+      redoStack = [];
+      updateUndoRedoButtons();
+      redrawPageStrokes(pageNum);
+      break;
+    }
+  }
+}
+
+function drawPenSegment(canvas, stroke) {
+  const pts = stroke.points;
+  const n = pts.length;
+  if (n < 2) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  ctx.save();
+  ctx.strokeStyle = stroke.color;
+  ctx.globalAlpha = 0.96;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = stroke.width * 0.85 * currentScale * dpr;
+  ctx.beginPath();
+  if (n === 2) {
+    ctx.moveTo(pts[0].x * w, pts[0].y * h);
+    ctx.lineTo(pts[1].x * w, pts[1].y * h);
+  } else {
+    const p0 = pts[n - 3];
+    const p1 = pts[n - 2];
+    const p2 = pts[n - 1];
+    ctx.moveTo(((p0.x + p1.x) / 2) * w, ((p0.y + p1.y) / 2) * h);
+    ctx.quadraticCurveTo(p1.x * w, p1.y * h, ((p1.x + p2.x) / 2) * w, ((p1.y + p2.y) / 2) * h);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawInkStroke(ctx, stroke, w, h, scaleFactor) {
+  const input = stroke.points.map((pt) => [pt.x * w, pt.y * h, pt.p ?? 0.5]);
+  const outline = getStroke(input, {
+    size: stroke.width * 1.45 * scaleFactor,
+    thinning: 0.45,
+    smoothing: 0.55,
+    streamline: 0.48,
+    easing: (t) => t,
+    start: { taper: 0, cap: true },
+    end: { taper: 0, cap: true },
+    simulatePressure: !stroke.hasPressure,
+    last: stroke.complete !== false,
+  });
+  if (!outline.length) return;
+  ctx.save();
+  ctx.fillStyle = stroke.color;
+  ctx.globalAlpha = 0.96;
+  ctx.beginPath();
+  const n = outline.length;
+  const first = outline[0];
+  const last = outline[n - 1];
+  ctx.moveTo((last[0] + first[0]) / 2, (last[1] + first[1]) / 2);
+  for (let i = 0; i < n; i++) {
+    const curr = outline[i];
+    const next = outline[(i + 1) % n];
+    ctx.quadraticCurveTo(curr[0], curr[1], (curr[0] + next[0]) / 2, (curr[1] + next[1]) / 2);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function redrawPageStrokes(pageNum) {
+  const st = pageStates.get(pageNum);
+  if (!st || !st.drawCanvas) return;
+  const canvas = st.drawCanvas;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const arr = strokesByPage.get(pageNum);
+  if (!arr || !arr.length) return;
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const scaleFactor = currentScale * dpr;
+
+  for (const s of arr) {
+    if (!s.points.length) continue;
+    if (s.tool === 'pen' && s.ink) {
+      drawInkStroke(ctx, s, w, h, scaleFactor);
+      continue;
+    }
+    ctx.save();
+    ctx.beginPath();
+    ctx.strokeStyle = s.color;
+    ctx.lineJoin = 'round';
+    if (s.tool === 'highlight') {
+      ctx.globalAlpha = 0.34;
+      ctx.lineCap = 'butt';
+      ctx.lineWidth = s.width * 4.2 * scaleFactor;
+    } else {
+      ctx.globalAlpha = 0.96;
+      ctx.lineCap = 'round';
+      ctx.lineWidth = s.width * 0.85 * scaleFactor;
+    }
+
+    const pts = s.points;
+    ctx.moveTo(pts[0].x * w, pts[0].y * h);
+    if (pts.length === 2) {
+      ctx.lineTo(pts[1].x * w, pts[1].y * h);
+    } else {
+      for (let i = 1; i < pts.length - 1; i++) {
+        const mx = ((pts[i].x + pts[i + 1].x) / 2) * w;
+        const my = ((pts[i].y + pts[i + 1].y) / 2) * h;
+        ctx.quadraticCurveTo(pts[i].x * w, pts[i].y * h, mx, my);
+      }
+      const last = pts[pts.length - 1];
+      ctx.lineTo(last.x * w, last.y * h);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function undo() {
+  const act = undoStack.pop();
+  if (!act) return;
+  const arr = strokesByPage.get(act.pageNum) || [];
+  if (act.type === 'add') {
+    const idx = arr.indexOf(act.stroke);
+    if (idx !== -1) arr.splice(idx, 1);
+  } else if (act.type === 'remove') {
+    arr.splice(act.index, 0, act.stroke);
+  } else if (act.type === 'clear') {
+    strokesByPage.set(act.pageNum, act.prevStrokes.slice());
+  }
+  if (act.type !== 'clear') strokesByPage.set(act.pageNum, arr);
+  redoStack.push(act);
+  redrawPageStrokes(act.pageNum);
+  updateUndoRedoButtons();
+}
+
+function redo() {
+  const act = redoStack.pop();
+  if (!act) return;
+  const arr = strokesByPage.get(act.pageNum) || [];
+  if (act.type === 'add') {
+    arr.push(act.stroke);
+  } else if (act.type === 'remove') {
+    arr.splice(act.index, 1);
+  } else if (act.type === 'clear') {
+    strokesByPage.set(act.pageNum, []);
+  }
+  if (act.type !== 'clear') strokesByPage.set(act.pageNum, arr);
+  undoStack.push(act);
+  redrawPageStrokes(act.pageNum);
+  updateUndoRedoButtons();
+}
+
+function clearCurrentPage() {
+  const arr = strokesByPage.get(currentPage);
+  if (!arr || !arr.length) {
+    showToast('No annotations on this page');
+    return;
+  }
+  undoStack.push({ type: 'clear', pageNum: currentPage, prevStrokes: arr.slice() });
+  redoStack = [];
+  strokesByPage.set(currentPage, []);
+  redrawPageStrokes(currentPage);
+  updateUndoRedoButtons();
+  showToast(`Cleared page ${currentPage}`);
+}
+
+// ---------- Comments / English Essay Notes ----------
+async function loadComments(path) {
+  try {
+    const res = await fetch(`/api/comments?path=${encodeURIComponent(path)}`);
+    const data = await res.json();
+    if (currentFile && currentFile.path === path && data.ok && Array.isArray(data.comments)) {
+      comments = data.comments;
+      for (const p of pageStates.keys()) renderPageComments(p);
+    }
+  } catch (_) {}
+}
+
+function scheduleSaveComments() {
+  if (!currentFile) return;
+  elCommentSaveHint.textContent = 'Saving…';
+  clearTimeout(commentSaveTimer);
+  commentSaveTimer = setTimeout(flushSaveComments, 350);
+}
+
+function flushSaveComments() {
+  if (!currentFile) return;
+  clearTimeout(commentSaveTimer);
+  const payload = { path: currentFile.path, comments };
+  fetch('/api/comments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }).then(() => {
+    elCommentSaveHint.textContent = 'Saved';
+  }).catch(() => {});
+}
+
+function renderPageComments(pageNum) {
+  const st = pageStates.get(pageNum);
+  if (!st || !st.commentsLayer) return;
+  st.commentsLayer.innerHTML = '';
+  const pageComments = comments.filter((c) => c.page === pageNum);
+  for (const c of pageComments) {
+    const btn = document.createElement('button');
+    btn.className = 'comment-pin' + (c.review ? ' has-review' : '');
+    btn.style.left = `${(c.x * 100).toFixed(2)}%`;
+    btn.style.top = `${(c.y * 100).toFixed(2)}%`;
+    const preview = (c.text || 'Empty note').trim().slice(0, 80);
+    btn.title = c.review?.estimatedBand
+      ? `[Band ${c.review.estimatedBand}] ${preview}`
+      : preview;
+    btn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCommentModal(c.id);
+    });
+    st.commentsLayer.appendChild(btn);
+  }
+}
+
+function countWords(str) {
+  const trimmed = (str || '').trim();
+  if (!trimmed) return 0;
+  return trimmed.split(/\s+/).length;
+}
+
+function updateCommentWordCount() {
+  const n = countWords(elCommentText.value);
+  elCommentWC.textContent = `${n} word${n === 1 ? '' : 's'}`;
+  elCommentWC.classList.toggle('good', n >= 150);
+}
+
+function createCommentAt(pageNum, x, y) {
+  const id = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const item = {
+    id,
+    page: pageNum,
+    x: Math.max(0.03, Math.min(0.97, x)),
+    y: Math.max(0.05, Math.min(0.97, y)),
+    task: '',
+    text: '',
+    targetBand: '6.5',
+    review: null,
+    updatedAt: Date.now(),
+  };
+  comments.push(item);
+  renderPageComments(pageNum);
+  openCommentModal(id);
+}
+
+function renderEssayReview(rev) {
+  if (!rev || !rev.ok) {
+    elCommentReview.classList.add('hidden');
+    return;
+  }
+  const est = rev.estimatedBand ? `Estimated: ${rev.estimatedBand} → ` : '';
+  elRevBandBadge.textContent = `${est}Target: Band ${rev.targetBand || '6.5'}`;
+  elRevModelBadge.textContent = rev.model ? `AI · ${rev.model}` : 'AI';
+  elRevSummaryEn.textContent = rev.summaryEn || '';
+  if (rev.summaryFa) {
+    elRevSummaryFa.textContent = rev.summaryFa;
+    elRevSummaryFa.classList.remove('hidden');
+  } else {
+    elRevSummaryFa.classList.add('hidden');
+  }
+
+  if (Array.isArray(rev.grammar) && rev.grammar.length) {
+    elRevGrammarList.innerHTML = '';
+    for (const g of rev.grammar) {
+      const li = document.createElement('li');
+      li.innerHTML =
+        (g.wrong ? `<span class="rev-wrong">${escapeHtml(g.wrong)}</span>` : '') +
+        (g.fixed ? `<span class="rev-fixed">${escapeHtml(g.fixed)}</span>` : '') +
+        (g.why ? `<span class="rev-why">— ${escapeHtml(g.why)}</span>` : '');
+      elRevGrammarList.appendChild(li);
+    }
+    elRevGrammarSec.classList.remove('hidden');
+  } else {
+    elRevGrammarSec.classList.add('hidden');
+  }
+
+  const hasTips = (rev.improvements && rev.improvements.length) || (rev.improvementsFa && rev.improvementsFa.length);
+  if (hasTips) {
+    elRevTipsTitle.textContent = `How to reach Band ${rev.targetBand || '6.5'}`;
+    elRevTipsList.innerHTML = (rev.improvements || []).map((t) => `<li>${escapeHtml(t)}</li>`).join('');
+    if (rev.improvementsFa && rev.improvementsFa.length) {
+      elRevTipsFaList.innerHTML = rev.improvementsFa.map((t) => `<li>${escapeHtml(t)}</li>`).join('');
+      elRevTipsFaList.classList.remove('hidden');
+    } else {
+      elRevTipsFaList.classList.add('hidden');
+    }
+    elRevTipsSec.classList.remove('hidden');
+  } else {
+    elRevTipsSec.classList.add('hidden');
+  }
+
+  if (rev.upgraded) {
+    elRevUpgradedTitle.textContent = `Upgraded Version (Band ${rev.targetBand || '6.5'})`;
+    elRevUpgradedText.textContent = rev.upgraded;
+    elRevUpgradedSec.classList.remove('hidden');
+  } else {
+    elRevUpgradedSec.classList.add('hidden');
+  }
+
+  elCommentReview.classList.remove('hidden');
+}
+
+function openCommentModal(id) {
+  const c = comments.find((x) => x.id === id);
+  if (!c) return;
+  if (activeCommentId && activeCommentId !== id) {
+    flushSaveComments();
+  }
+  activeCommentId = id;
+  hidePopover();
+  elCommentTitle.textContent = `Note / Essay · Page ${c.page}`;
+  elCommentTask.value = c.task || '';
+  elCommentText.value = c.text || '';
+  elCommentBand.value = c.targetBand || '6.5';
+  elCommentReviewError.textContent = '';
+  elCommentReviewError.classList.add('hidden');
+  elBtnCommentReview.disabled = false;
+  elBtnCommentReviewLabel.textContent = 'Check & Improve (AI)';
+  elCommentSaveHint.textContent = 'Saved';
+  updateCommentWordCount();
+  renderEssayReview(c.review);
+  elCommentModal.classList.remove('hidden');
+  // Clamp inside viewport if user resized window
+  const r = elCommentModal.getBoundingClientRect();
+  if (elCommentModal.style.left) {
+    const left = Math.max(8, Math.min(window.innerWidth - r.width - 8, r.left));
+    const top = Math.max(54, Math.min(window.innerHeight - r.height - 8, r.top));
+    elCommentModal.style.left = `${Math.round(left)}px`;
+    elCommentModal.style.top = `${Math.round(top)}px`;
+  }
+  setTimeout(() => elCommentText.focus(), 20);
+}
+
+function closeCommentModal() {
+  if (elCommentModal.classList.contains('hidden')) return;
+  const c = comments.find((x) => x.id === activeCommentId);
+  if (c && !c.text.trim() && !c.task.trim() && !c.review) {
+    // Discard completely empty brand-new pin
+    comments = comments.filter((x) => x.id !== c.id);
+    renderPageComments(c.page);
+  }
+  flushSaveComments();
+  activeCommentId = null;
+  elCommentModal.classList.add('hidden');
+}
+
+function onCommentFieldEdit() {
+  const c = comments.find((x) => x.id === activeCommentId);
+  if (!c) return;
+  c.task = elCommentTask.value;
+  c.text = elCommentText.value;
+  c.targetBand = elCommentBand.value;
+  c.updatedAt = Date.now();
+  updateCommentWordCount();
+  renderPageComments(c.page);
+  scheduleSaveComments();
+}
+
+elCommentTask.addEventListener('input', onCommentFieldEdit);
+elCommentText.addEventListener('input', onCommentFieldEdit);
+elCommentBand.addEventListener('change', onCommentFieldEdit);
+$('btn-close-comment').addEventListener('click', closeCommentModal);
+$('btn-done-comment').addEventListener('click', closeCommentModal);
+
+// Make floating comment window draggable by its header
+(() => {
+  const handle = $('comment-drag-handle');
+  let dragging = false, startX = 0, startY = 0, origLeft = 0, origTop = 0;
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    dragging = true;
+    handle.setPointerCapture(e.pointerId);
+    const r = elCommentModal.getBoundingClientRect();
+    origLeft = r.left;
+    origTop = r.top;
+    startX = e.clientX;
+    startY = e.clientY;
+    elCommentModal.style.right = 'auto';
+    elCommentModal.style.left = `${Math.round(origLeft)}px`;
+    elCommentModal.style.top = `${Math.round(origTop)}px`;
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const r = elCommentModal.getBoundingClientRect();
+    const nx = Math.max(8, Math.min(window.innerWidth - r.width - 8, origLeft + (e.clientX - startX)));
+    const ny = Math.max(54, Math.min(window.innerHeight - 60, origTop + (e.clientY - startY)));
+    elCommentModal.style.left = `${Math.round(nx)}px`;
+    elCommentModal.style.top = `${Math.round(ny)}px`;
+  });
+  const stop = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+  };
+  handle.addEventListener('pointerup', stop);
+  handle.addEventListener('pointercancel', stop);
+})();
+$('btn-delete-comment').addEventListener('click', () => {
+  const c = comments.find((x) => x.id === activeCommentId);
+  if (!c) return;
+  const page = c.page;
+  comments = comments.filter((x) => x.id !== c.id);
+  activeCommentId = null;
+  elCommentModal.classList.add('hidden');
+  renderPageComments(page);
+  flushSaveComments();
+  showToast('Note deleted', 1100);
+});
+
+elBtnCommentReview.addEventListener('click', async () => {
+  const c = comments.find((x) => x.id === activeCommentId);
+  if (!c) return;
+  const text = elCommentText.value.trim();
+  if (!text) {
+    showToast('Write your text first');
+    elCommentText.focus();
+    return;
+  }
+  if (!aiConfig.hasApiKey || !aiConfig.baseUrl || !aiConfig.model) {
+    openSettingsModal();
+    showToast('Please configure your AI provider in Settings first', 2400);
+    return;
+  }
+  const targetId = c.id;
+  elBtnCommentReview.disabled = true;
+  elBtnCommentReviewLabel.textContent = 'Reviewing…';
+  elCommentReviewError.classList.add('hidden');
+  try {
+    const res = await fetch('/api/ai-review-essay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        task: elCommentTask.value.trim(),
+        targetBand: elCommentBand.value,
+      }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      if (data.error === 'no-key') {
+        aiConfig.hasApiKey = false;
+        openSettingsModal();
+      } else {
+        elCommentReviewError.textContent = data.error || 'Review failed';
+        elCommentReviewError.classList.remove('hidden');
+      }
+      return;
+    }
+    const target = comments.find((x) => x.id === targetId);
+    if (target) {
+      target.review = data;
+      renderPageComments(target.page);
+      flushSaveComments();
+    }
+    if (activeCommentId === targetId) {
+      renderEssayReview(data);
+      elCommentReview.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  } catch (_) {
+    elCommentReviewError.textContent = 'Network error';
+    elCommentReviewError.classList.remove('hidden');
+  } finally {
+    elBtnCommentReview.disabled = false;
+    elBtnCommentReviewLabel.textContent = 'Check & Improve (AI)';
+  }
+});
+
+elBtnRevSpeak.addEventListener('click', () => {
+  const txt = elRevUpgradedText.textContent.trim();
+  if (txt) speakText(txt, prefs.accent, false, elBtnRevSpeak);
+});
+$('btn-rev-copy').addEventListener('click', async () => {
+  const txt = elRevUpgradedText.textContent.trim();
+  if (!txt) return;
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast('Upgraded version copied', 1100);
+  } catch (_) {}
+});
+
+// ---------- Pronunciation & Dictionary Popover ----------
+async function speakText(text, accent = prefs.accent, slow = false, triggerBtn = null) {
+  const clean = (text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return;
+  document.querySelectorAll('.pop-btn.speaking, .ai-mini-btn.speaking').forEach((b) => b.classList.remove('speaking'));
+  if (triggerBtn) triggerBtn.classList.add('speaking');
+  try {
+    const res = await fetch(`/api/tts?text=${encodeURIComponent(clean)}&accent=${encodeURIComponent(accent)}&slow=${slow ? 1 : 0}`);
+    const data = await res.json();
+    if (!data.ok) {
+      showToast('Pronunciation failed');
+    } else if (data.source === 'offline') {
+      showToast('Offline voice (espeak-ng)', 1200);
+    }
+  } catch (_) {
+    showToast('Pronunciation failed');
+  } finally {
+    if (triggerBtn) setTimeout(() => triggerBtn.classList.remove('speaking'), 700);
+  }
+}
+
+function showPopoverForSelection(autoSpeak = false) {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed) {
+    hidePopover();
+    return;
+  }
+  const text = sel.toString().replace(/\s+/g, ' ').trim();
+  if (!text || text.length < 1) {
+    hidePopover();
+    return;
+  }
+  // Ignore selections outside viewer
+  if (!elViewer.contains(sel.anchorNode)) {
+    hidePopover();
+    return;
+  }
+
+  selectedText = text.slice(0, 600);
+  const range = sel.getRangeAt(0);
+  const rect = range.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    hidePopover();
+    return;
+  }
+
+  elPopWord.textContent = selectedText.length > 28 ? selectedText.slice(0, 28) + '…' : selectedText;
+  elPopWord.title = selectedText;
+  elPopPhonetic.textContent = '';
+  elPopDefWrap.classList.add('hidden');
+  elPopFa.textContent = '';
+  elPopFa.classList.add('hidden');
+  elPopAiResult.classList.add('hidden');
+  elPopAiEn.textContent = '';
+  elPopAiNote.textContent = '';
+  elPopAiNote.classList.add('hidden');
+  elPopAiFa.textContent = '';
+  elPopAiFa.classList.add('hidden');
+  elPopAiBar.classList.remove('hidden');
+  elBtnAiExplain.disabled = false;
+  elBtnAiLabel.textContent = 'Explain with AI';
+  elPopAiError.textContent = '';
+  elPopAiError.classList.add('hidden');
+  elPopover.classList.remove('hidden');
+
+  const clampPopoverTop = () => {
+    const newRect = elPopover.getBoundingClientRect();
+    if (newRect.top < 56) {
+      elPopover.style.top = `${Math.round(rect.bottom + 10)}px`;
+    } else if (newRect.bottom > window.innerHeight - 10) {
+      elPopover.style.top = `${Math.max(56, Math.round(rect.top - newRect.height - 10))}px`;
+    }
+  };
+
+  // Position popover
+  const popRect = elPopover.getBoundingClientRect();
+  let left = rect.left + rect.width / 2 - popRect.width / 2;
+  left = Math.max(12, Math.min(window.innerWidth - popRect.width - 12, left));
+  let top = rect.top - popRect.height - 10;
+  if (top < 56) top = rect.bottom + 10;
+  elPopover.style.left = `${Math.round(left)}px`;
+  elPopover.style.top = `${Math.round(top)}px`;
+
+  if (autoSpeak) {
+    const btn = prefs.accent === 'en-GB' ? elPopUk : elPopUs;
+    speakText(selectedText, prefs.accent, false, btn);
+  }
+
+  const seq = ++popRequestSeq;
+
+  // Fetch phonetic & short English definition for single words
+  const isSingleWord = /^[a-zA-Z][a-zA-Z'-]{0,40}$/.test(selectedText.replace(/[.,;:!?()[\]"]/g, ''));
+  if (isSingleWord) {
+    const cleanWord = selectedText.replace(/[.,;:!?()[\]"]/g, '');
+    fetch(`/api/define?word=${encodeURIComponent(cleanWord)}`)
+      .then((r) => r.json())
+      .then((data) => {
+        if (seq !== popRequestSeq || elPopover.classList.contains('hidden')) return;
+        if (data.ok) {
+          if (data.phonetic) elPopPhonetic.textContent = data.phonetic;
+          if (data.definition) {
+            elPopPos.textContent = data.partOfSpeech ? `${data.partOfSpeech}` : '';
+            elPopDef.textContent = data.definition;
+            elPopDefWrap.classList.remove('hidden');
+            clampPopoverTop();
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  // Fetch short Persian translation in parallel (works for words & short phrases)
+  fetch(`/api/translate?text=${encodeURIComponent(selectedText)}`)
+    .then((r) => r.json())
+    .then((data) => {
+      if (seq !== popRequestSeq || elPopover.classList.contains('hidden')) return;
+      if (data.ok && data.fa) {
+        elPopFa.textContent = data.fa;
+        elPopFa.classList.remove('hidden');
+        clampPopoverTop();
+      }
+    })
+    .catch(() => {});
+}
+
+function hidePopover() {
+  popRequestSeq++;
+  elPopover.classList.add('hidden');
+}
+
+// ---------- Study Timer ----------
+function formatTime(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function renderTimer() {
+  elTimerDisplay.textContent = formatTime(timerSeconds);
+  elBtnTimer.classList.toggle('running', !!timerInterval);
+  elBtnTimer.classList.toggle('warning', timerMode === 'countdown' && timerSeconds > 0 && timerSeconds <= 120);
+}
+
+function toggleTimer() {
+  if (timerInterval) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+  } else {
+    timerInterval = setInterval(() => {
+      if (timerMode === 'stopwatch') {
+        timerSeconds++;
+      } else {
+        timerSeconds--;
+        if (timerSeconds <= 0) {
+          timerSeconds = 0;
+          clearInterval(timerInterval);
+          timerInterval = null;
+          showToast('Timer finished!', 4000);
+        }
+      }
+      renderTimer();
+    }, 1000);
+  }
+  renderTimer();
+}
+
+function setTimerPreset(val) {
+  if (timerInterval) {
+    clearInterval(timerInterval);
+    timerInterval = null;
+  }
+  if (val === 'stopwatch') {
+    timerMode = 'stopwatch';
+    timerSeconds = 0;
+    timerInitial = 0;
+  } else if (val === 'reset') {
+    timerSeconds = timerInitial;
+  } else {
+    const sec = parseInt(val, 10) || 0;
+    timerMode = 'countdown';
+    timerSeconds = sec;
+    timerInitial = sec;
+    toggleTimer();
+  }
+  renderTimer();
+}
+
+// ---------- Event Bindings ----------
+$('btn-open-welcome').addEventListener('click', () => postNative({ action: 'open_dialog' }));
+$('btn-theme-welcome').addEventListener('click', () => {
+  applyTheme(prefs.theme === 'dark' ? 'light' : 'dark');
+  savePrefs();
+});
+
+$('btn-home').addEventListener('click', async () => {
+  flushSaveState();
+  hidePopover();
+  elToolbar.classList.add('hidden');
+  elViewer.classList.add('hidden');
+  elSidebar.classList.add('hidden');
+  elWelcome.classList.remove('hidden');
+  postNative({ action: 'set_title', title: 'PDFReader', subtitle: SLOT > 1 ? `Window ${SLOT}` : '' });
+  const res = await fetch('/api/init');
+  const data = await res.json();
+  renderRecents(data.recent);
+});
+
+elBtnSidebar.addEventListener('click', () => {
+  const willShow = elSidebar.classList.contains('hidden');
+  elSidebar.classList.toggle('hidden');
+  elBtnSidebar.classList.toggle('active', willShow);
+  if (willShow && !thumbsBuilt) buildThumbnails();
+  highlightActiveThumb();
+});
+$('btn-close-sidebar').addEventListener('click', () => {
+  elSidebar.classList.add('hidden');
+  elBtnSidebar.classList.remove('active');
+});
+
+$('btn-prev').addEventListener('click', () => scrollToPage(currentPage - 1, 0, true));
+$('btn-next').addEventListener('click', () => scrollToPage(currentPage + 1, 0, true));
+
+elPageInput.addEventListener('change', () => {
+  const val = parseInt(elPageInput.value, 10);
+  if (!isNaN(val)) scrollToPage(val, 0, true);
+  else elPageInput.value = String(currentPage);
+});
+elPageInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    elPageInput.blur();
+  }
+});
+
+document.querySelectorAll('.seg-btn').forEach((btn) => {
+  btn.addEventListener('click', () => setTool(btn.dataset.tool));
+});
+elStrokeSize.addEventListener('change', () => {
+  strokeSize = parseInt(elStrokeSize.value, 10) || 4;
+});
+elBtnNeatPen.addEventListener('click', () => {
+  neatPen = !neatPen;
+  elBtnNeatPen.classList.toggle('active', neatPen);
+  showToast(neatPen ? 'Neat smoothing: ON' : 'Neat smoothing: OFF', 1200);
+});
+elBtnInkPen.addEventListener('click', () => {
+  inkPen = !inkPen;
+  elBtnInkPen.classList.toggle('active', inkPen);
+  showToast(inkPen ? 'Natural ink (perfect-freehand): ON' : 'Natural ink: OFF', 1200);
+});
+
+elBtnUndo.addEventListener('click', undo);
+elBtnRedo.addEventListener('click', redo);
+$('btn-clear-page').addEventListener('click', clearCurrentPage);
+
+$('btn-zoom-out').addEventListener('click', () => applyZoom(currentScale / 1.15, 'custom'));
+$('btn-zoom-in').addEventListener('click', () => applyZoom(currentScale * 1.15, 'custom'));
+elBtnZoomFit.addEventListener('click', () => {
+  const dim = basePageDims[currentPage - 1] || basePageDims[0];
+  if (dim) applyZoom(computeFitWidthScale(dim.width), 'fit-width');
+});
+
+elBtnAccent.addEventListener('click', () => {
+  applyAccent(prefs.accent === 'en-GB' ? 'en-US' : 'en-GB');
+  savePrefs();
+  showToast(`Default accent: ${prefs.accent === 'en-GB' ? 'British (UK)' : 'American (US)'}`, 1200);
+});
+
+elBtnFilter.addEventListener('click', () => {
+  const idx = (FILTERS.indexOf(prefs.pageFilter) + 1) % FILTERS.length;
+  applyFilter(FILTERS[idx]);
+  savePrefs();
+  showToast(`Page filter: ${FILTER_LABELS[prefs.pageFilter]}`, 1200);
+});
+
+$('btn-theme').addEventListener('click', () => {
+  applyTheme(prefs.theme === 'dark' ? 'light' : 'dark');
+  savePrefs();
+});
+
+const elBtnFs = $('btn-fullscreen');
+const elIcoFs = $('ico-fs');
+elBtnFs.addEventListener('click', () => postNative({ action: 'toggle_fullscreen' }));
+window.__pdfReaderFullscreenChanged = (isFs) => {
+  elBtnFs.classList.toggle('active', !!isFs);
+  elBtnFs.title = isFs ? 'Exit fullscreen (F11)' : 'Fullscreen (F11)';
+  elIcoFs.innerHTML = isFs
+    ? '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>'
+    : '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>';
+};
+
+$('btn-new-win').addEventListener('click', () => {
+  flushSaveState();
+  postNative({ action: 'new_window', path: currentFile?.path });
+});
+
+// Timer events
+elBtnTimer.addEventListener('click', () => {
+  elTimerMenu.classList.add('hidden');
+  toggleTimer();
+});
+$('btn-timer-reset').addEventListener('click', () => {
+  elTimerMenu.classList.add('hidden');
+  setTimerPreset('reset');
+});
+elBtnTimer.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const r = elBtnTimer.getBoundingClientRect();
+  elTimerMenu.style.top = `${Math.round(r.bottom + 6)}px`;
+  elTimerMenu.style.right = `${Math.max(10, Math.round(window.innerWidth - r.right))}px`;
+  elTimerMenu.classList.toggle('hidden');
+});
+elTimerMenu.querySelectorAll('button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    setTimerPreset(btn.dataset.timer);
+    elTimerMenu.classList.add('hidden');
+  });
+});
+
+// Viewer scroll & selection (throttled via requestAnimationFrame)
+elViewer.addEventListener('scroll', () => {
+  if (!elPopover.classList.contains('hidden')) hidePopover();
+  if (scrollRaf) return;
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    updateCurrentPageFromScroll();
+  });
+}, { passive: true });
+
+elViewer.addEventListener('mouseup', (e) => {
+  if (activeTool !== 'select') return;
+  if (e.detail >= 2) return; // handled by dblclick
+  setTimeout(() => showPopoverForSelection(false), 12);
+});
+
+elViewer.addEventListener('dblclick', () => {
+  if (activeTool !== 'select') return;
+  setTimeout(() => showPopoverForSelection(true), 12);
+});
+
+// Ctrl + Wheel zoom
+elViewer.addEventListener('wheel', (e) => {
+  if (!e.ctrlKey || !pdfDoc) return;
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+  applyZoom(currentScale * factor, 'custom');
+}, { passive: false });
+
+// Popover buttons
+elPopUk.addEventListener('click', () => speakText(selectedText, 'en-GB', false, elPopUk));
+elPopUs.addEventListener('click', () => speakText(selectedText, 'en-US', false, elPopUs));
+elPopSlow.addEventListener('click', () => speakText(selectedText, prefs.accent, true, elPopSlow));
+$('pop-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(selectedText);
+    showToast('Copied', 1000);
+  } catch (_) {}
+});
+
+elBtnAiExplain.addEventListener('click', async () => {
+  if (!selectedText) return;
+  if (!aiConfig.hasApiKey || !aiConfig.baseUrl || !aiConfig.model) {
+    openSettingsModal();
+    showToast('Please configure your AI provider in Settings first', 2400);
+    return;
+  }
+  const seq = popRequestSeq;
+  const textToExplain = selectedText;
+  elBtnAiExplain.disabled = true;
+  elBtnAiLabel.textContent = 'Thinking…';
+  elPopAiError.textContent = '';
+  elPopAiError.classList.add('hidden');
+
+  try {
+    const res = await fetch('/api/ai-explain', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: textToExplain }),
+    });
+    const data = await res.json();
+    if (seq !== popRequestSeq || elPopover.classList.contains('hidden')) return;
+    if (!data.ok) {
+      if (data.error === 'no-key') {
+        aiConfig.hasApiKey = false;
+        openSettingsModal();
+      } else {
+        elPopAiError.textContent = data.error || 'AI request failed';
+        elPopAiError.title = data.error || '';
+        elPopAiError.classList.remove('hidden');
+      }
+      elBtnAiExplain.disabled = false;
+      elBtnAiLabel.textContent = 'Explain with AI';
+      return;
+    }
+    elPopAiModel.textContent = data.model ? `AI • ${data.model}` : 'AI';
+    elPopAiEn.textContent = data.en || '';
+    if (data.note) {
+      elPopAiNote.textContent = data.note;
+      elPopAiNote.classList.remove('hidden');
+    }
+    if (data.fa) {
+      elPopAiFa.textContent = data.fa;
+      elPopAiFa.classList.remove('hidden');
+    }
+    elBtnAiSpeak.classList.toggle('hidden', !(data.en || data.note));
+    elPopAiResult.classList.remove('hidden');
+    elPopAiBar.classList.add('hidden');
+    // Keep popover inside viewport
+    const r = elPopover.getBoundingClientRect();
+    if (r.bottom > window.innerHeight - 10) {
+      elPopover.style.top = `${Math.max(56, window.innerHeight - r.height - 12)}px`;
+    }
+  } catch (_) {
+    if (seq !== popRequestSeq) return;
+    elPopAiError.textContent = 'Network error';
+    elPopAiError.classList.remove('hidden');
+    elBtnAiExplain.disabled = false;
+    elBtnAiLabel.textContent = 'Explain with AI';
+  }
+});
+
+elBtnAiSpeak.addEventListener('click', () => {
+  const parts = [elPopAiEn.textContent.trim(), elPopAiNote.textContent.trim()].filter(Boolean);
+  const full = parts.join(' ');
+  if (full) speakText(full, prefs.accent, false, elBtnAiSpeak);
+});
+
+elBtnAiCopy.addEventListener('click', async () => {
+  const parts = [
+    elPopAiEn.textContent.trim(),
+    elPopAiNote.textContent.trim(),
+    elPopAiFa.textContent.trim(),
+  ].filter(Boolean);
+  if (!parts.length) return;
+  try {
+    await navigator.clipboard.writeText(parts.join('\n'));
+    showToast('Explanation copied', 1100);
+  } catch (_) {}
+});
+
+// Settings modal
+function openSettingsModal() {
+  elAiKeyInput.value = '';
+  elAiKeyInput.placeholder = aiConfig.hasApiKey ? '•••••••• (saved — leave blank to keep)' : 'Enter your API key';
+  elBtnClearKey.classList.toggle('hidden', !aiConfig.hasApiKey);
+  elAiKeyStatus.textContent = aiConfig.hasApiKey
+    ? 'API key is saved locally in ~/.config/pdfreader/state.json (chmod 600).'
+    : 'Stored locally in ~/.config/pdfreader/state.json (chmod 600).';
+  elAiUrlInput.value = aiConfig.baseUrl || '';
+  elAiModelInput.value = aiConfig.model || '';
+  elAiEffortInput.value = aiConfig.reasoningEffort || '';
+  elSettingsModal.classList.remove('hidden');
+}
+
+function closeSettingsModal() {
+  elSettingsModal.classList.add('hidden');
+}
+
+$('btn-settings').addEventListener('click', openSettingsModal);
+$('btn-settings-welcome').addEventListener('click', openSettingsModal);
+$('btn-close-settings').addEventListener('click', closeSettingsModal);
+$('btn-cancel-settings').addEventListener('click', closeSettingsModal);
+elSettingsModal.addEventListener('mousedown', (e) => {
+  if (e.target === elSettingsModal) closeSettingsModal();
+});
+
+elBtnClearKey.addEventListener('click', async () => {
+  const res = await fetch('/api/ai-config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clearApiKey: true }),
+  });
+  const data = await res.json();
+  if (data.ok && data.ai) {
+    aiConfig = data.ai;
+    openSettingsModal();
+    showToast('API key removed');
+  }
+});
+
+$('btn-save-settings').addEventListener('click', async () => {
+  const payload = {
+    baseUrl: elAiUrlInput.value.trim(),
+    model: elAiModelInput.value.trim(),
+    reasoningEffort: elAiEffortInput.value,
+  };
+  if (elAiKeyInput.value.trim()) {
+    payload.apiKey = elAiKeyInput.value.trim();
+  }
+  const res = await fetch('/api/ai-config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (data.ok && data.ai) {
+    aiConfig = data.ai;
+    closeSettingsModal();
+    showToast('AI settings saved');
+  }
+});
+
+// Close menus on outside click
+document.addEventListener('mousedown', (e) => {
+  if (!elTimerMenu.contains(e.target) && !elBtnTimer.contains(e.target)) {
+    elTimerMenu.classList.add('hidden');
+  }
+  if (!elPopover.contains(e.target) && !elViewer.contains(e.target)) {
+    hidePopover();
+  }
+});
+
+// Resize refit when in fit-width mode
+new ResizeObserver(() => {
+  if (!pdfDoc || zoomMode !== 'fit-width') return;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    const dim = basePageDims[currentPage - 1] || basePageDims[0];
+    if (dim) applyZoom(computeFitWidthScale(dim.width), 'fit-width');
+  }, 140);
+}).observe(elViewer);
+
+// Keyboard shortcuts
+document.addEventListener('keydown', (e) => {
+  const tag = (e.target?.tagName || '').toLowerCase();
+  const inInput = tag === 'input' || tag === 'textarea' || tag === 'select';
+  const ctrl = e.ctrlKey || e.metaKey;
+
+  if (ctrl && e.key.toLowerCase() === 'o') {
+    e.preventDefault();
+    postNative({ action: 'open_dialog' });
+    return;
+  }
+  if (ctrl && e.shiftKey && e.key.toLowerCase() === 'n') {
+    e.preventDefault();
+    flushSaveState();
+    postNative({ action: 'new_window', path: currentFile?.path });
+    return;
+  }
+  if (e.key === 'Escape' && !elSettingsModal.classList.contains('hidden')) {
+    closeSettingsModal();
+    return;
+  }
+  if (e.key === 'Escape' && !elCommentModal.classList.contains('hidden') && elCommentModal.contains(document.activeElement)) {
+    closeCommentModal();
+    return;
+  }
+  if (!pdfDoc) return;
+
+  if (ctrl && e.key.toLowerCase() === 'g') {
+    e.preventDefault();
+    elPageInput.focus();
+    elPageInput.select();
+    return;
+  }
+  if (ctrl && (e.key === '=' || e.key === '+')) {
+    e.preventDefault();
+    applyZoom(currentScale * 1.15, 'custom');
+    return;
+  }
+  if (ctrl && e.key === '-') {
+    e.preventDefault();
+    applyZoom(currentScale / 1.15, 'custom');
+    return;
+  }
+  if (ctrl && e.key === '0') {
+    e.preventDefault();
+    const dim = basePageDims[currentPage - 1] || basePageDims[0];
+    if (dim) applyZoom(computeFitWidthScale(dim.width), 'fit-width');
+    return;
+  }
+  if (ctrl && !e.shiftKey && e.key.toLowerCase() === 'z') {
+    e.preventDefault();
+    undo();
+    return;
+  }
+  if (ctrl && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+    e.preventDefault();
+    redo();
+    return;
+  }
+  if (e.key === 'F11') {
+    e.preventDefault();
+    postNative({ action: 'toggle_fullscreen' });
+    return;
+  }
+
+  if (inInput) return;
+
+  const k = e.key.toLowerCase();
+  if (k === 'v' || k === '1') setTool('select');
+  else if (k === 'h' || k === '2') setTool('highlight');
+  else if (k === 'p' || k === '3') setTool('pen');
+  else if (k === 'e' || k === '4') setTool('eraser');
+  else if (k === 'c' || k === '5') setTool('comment');
+  else if (k === 's') {
+    const sel = window.getSelection()?.toString().trim();
+    if (sel) speakText(sel, prefs.accent, false);
+  } else if (e.key === 'Escape') {
+    closeSettingsModal();
+    hidePopover();
+    elTimerMenu.classList.add('hidden');
+    if (activeTool !== 'select') setTool('select');
+  } else if (e.key === 'ArrowLeft') {
+    scrollToPage(currentPage - 1, 0, true);
+  } else if (e.key === 'ArrowRight') {
+    scrollToPage(currentPage + 1, 0, true);
+  }
+});
+
+// ---------- Boot ----------
+async function init() {
+  try {
+    const res = await fetch('/api/init');
+    const data = await res.json();
+    prefs = { ...prefs, ...(data.prefs || {}) };
+    if (data.ai) aiConfig = { ...aiConfig, ...data.ai };
+    applyTheme(prefs.theme);
+    applyAccent(prefs.accent);
+    applyFilter(prefs.pageFilter);
+    renderRecents(data.recent || []);
+    if (INITIAL_FILE) {
+      openPdf(INITIAL_FILE, SLOT);
+    }
+  } catch (err) {
+    console.error('init failed', err);
+  }
+}
+
+init();

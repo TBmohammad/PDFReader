@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDFReader</title>
+  <link rel="stylesheet" href="/vendor/pdfjs/pdf_viewer.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <!-- Sleek Toolbar (shown when PDF is open) -->
+    <header id="toolbar" class="toolbar hidden" dir="ltr">
+      <div class="tb-group tb-left">
+        <button id="btn-home" class="icon-btn" title="Recent files">
+          <svg viewBox="0 0 24 24"><path d="M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1V9.5z"/></svg>
+        </button>
+        <button id="btn-sidebar" class="icon-btn" title="Toggle page thumbnails">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+        </button>
+        <div class="divider"></div>
+        <button id="btn-prev" class="icon-btn" title="Previous page (←)">
+          <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <div class="page-jump">
+          <input id="page-input" type="number" min="1" value="1" aria-label="Page number" title="Go to page (Ctrl+G)" />
+          <span class="page-sep">/</span>
+          <span id="page-count">0</span>
+        </div>
+        <button id="btn-next" class="icon-btn" title="Next page (→)">
+          <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
+      </div>
+
+      <!-- Center: Annotation Tools (Temporary) -->
+      <div class="tb-group tb-center">
+        <div class="segmented" role="group" aria-label="Tools">
+          <button class="seg-btn active" data-tool="select" title="Select text to pronounce (V / 1)">
+            <svg viewBox="0 0 24 24"><path d="M5 3l14 9-6.5 1.5L9 20 5 3z"/></svg>
+          </button>
+          <button class="seg-btn" data-tool="highlight" title="Temporary highlighter (H / 2)">
+            <svg viewBox="0 0 24 24"><path d="M9 11l-6 6v3h9l3-3"/><path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>
+          </button>
+          <button class="seg-btn" data-tool="pen" title="Temporary pen (P / 3)">
+            <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+          </button>
+          <button class="seg-btn" data-tool="eraser" title="Stroke eraser (E / 4)">
+            <svg viewBox="0 0 24 24"><path d="M20 20H7L3 16c-.6-.6-.6-1.5 0-2.1l10-10c.6-.6 1.5-.6 2.1 0l6 6c.6.6.6 1.5 0 2.1L13 20"/><path d="M6 11l7 7"/></svg>
+          </button>
+          <button class="seg-btn" data-tool="comment" title="Add comment / English essay note (C / 5)">
+            <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          </button>
+        </div>
+
+        <!-- Contextual Color & Size swatches (shown for pen/highlight) -->
+        <div id="draw-options" class="draw-options hidden">
+          <div id="color-swatches" class="swatches"></div>
+          <select id="stroke-size" class="mini-select" title="Stroke width">
+            <option value="2">Thin</option>
+            <option value="4" selected>Med</option>
+            <option value="7">Thick</option>
+          </select>
+          <button id="btn-neat-pen" class="neat-btn active" title="Neat: smooth jitter & straighten lines (toggleable)">
+            <svg viewBox="0 0 24 24"><path d="M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8L19 13M17.8 6.2L19 5M3 21l9-9M12.2 6.2L11 5"/></svg>
+            <span>Neat</span>
+          </button>
+          <button id="btn-ink-pen" class="neat-btn active no-sep" title="Ink: natural variable-width pen (perfect-freehand, toggleable)">
+            <svg viewBox="0 0 24 24"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>
+            <span>Ink</span>
+          </button>
+        </div>
+
+        <div class="divider"></div>
+        <button id="btn-undo" class="icon-btn" title="Undo (Ctrl+Z)" disabled>
+          <svg viewBox="0 0 24 24"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+        </button>
+        <button id="btn-redo" class="icon-btn" title="Redo (Ctrl+Y)" disabled>
+          <svg viewBox="0 0 24 24"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>
+        </button>
+        <button id="btn-clear-page" class="icon-btn" title="Clear annotations on this page">
+          <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+        </button>
+      </div>
+
+      <!-- Right: Zoom, Timer, Accent, Filter, Theme, Split Window -->
+      <div class="tb-group tb-right">
+        <button id="btn-zoom-out" class="icon-btn" title="Zoom out (Ctrl+-)">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+        </button>
+        <button id="btn-zoom-fit" class="pill-btn" title="Fit to width (Ctrl+0)">Fit</button>
+        <button id="btn-zoom-in" class="icon-btn" title="Zoom in (Ctrl++)">
+          <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+        </button>
+        <div class="divider"></div>
+        <!-- Compact Study Timer -->
+        <div class="timer-wrap">
+          <button id="btn-timer" class="pill-btn timer-btn" title="Study Timer (Click: start/pause | Right-click: presets)">
+            <svg viewBox="0 0 24 24" class="mini-ico"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M9 2h6"/></svg>
+            <span id="timer-display">00:00</span>
+          </button>
+          <button id="btn-timer-reset" class="icon-btn small timer-reset-btn" title="Reset timer">
+            <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>
+          <div id="timer-menu" class="popover-menu hidden" dir="ltr">
+            <button data-timer="stopwatch">Stopwatch (count up)</button>
+            <button data-timer="1200">20 min (Reading / Task 1)</button>
+            <button data-timer="2400">40 min (Writing Task 2)</button>
+            <button data-timer="3600">60 min (Full section)</button>
+            <div class="menu-sep"></div>
+            <button data-timer="reset">Reset</button>
+          </div>
+        </div>
+        <button id="btn-accent" class="pill-btn" title="Default pronunciation accent (click to switch)">UK</button>
+        <button id="btn-filter" class="icon-btn" title="Page filter (Normal / Warm / Dark)">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none"/></svg>
+        </button>
+        <button id="btn-theme" class="icon-btn" title="Toggle light / dark theme">
+          <svg id="ico-theme" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        </button>
+        <button id="btn-fullscreen" class="icon-btn" title="Fullscreen (F11)">
+          <svg id="ico-fs" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+        <button id="btn-settings" class="icon-btn" title="AI Settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+        <button id="btn-new-win" class="pill-btn accent-btn" title="Open same PDF in second window (Ctrl+Shift+N)">
+          <svg viewBox="0 0 24 24" class="mini-ico"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+          <span>2nd</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div id="workspace" class="workspace">
+      <!-- Welcome Screen -->
+      <section id="welcome" class="welcome" dir="ltr">
+        <div class="welcome-card">
+          <div class="brand">
+            <div class="brand-logo">
+              <svg viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="url(#g)"/><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#06b6d4"/></linearGradient></defs><path d="M9 9h6a3 3 0 0 1 3 3v11a2 2 0 0 0-2-2H9V9z" fill="#fff" opacity="0.95"/><path d="M23 9h-6a3 3 0 0 0-3 3v11a2 2 0 0 1 2-2h7V9z" fill="#fff" opacity="0.7"/></svg>
+            </div>
+            <div>
+              <h1>PDFReader</h1>
+              <p>Fast, distraction-free PDF reader built for English study</p>
+              <div class="feature-pills">
+                <span>Dual Monitor</span>
+                <span>Temp Ink</span>
+                <span>UK / US Voice</span>
+                <span>AI Tutor</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="welcome-actions">
+            <button id="btn-open-welcome" class="primary-btn">
+              <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
+              <span>Open PDF</span>
+            </button>
+            <button id="btn-theme-welcome" class="ghost-btn">Toggle theme</button>
+            <button id="btn-settings-welcome" class="ghost-btn">AI Settings</button>
+          </div>
+
+          <p class="drop-hint">Or drag and drop a PDF anywhere onto this window. Annotations are temporary and never modify your original file.</p>
+
+          <div id="recent-section" class="recent-section hidden">
+            <div class="section-title">Recent Files</div>
+            <ul id="recent-list" class="recent-list"></ul>
+          </div>
+
+          <div class="shortcuts-strip" dir="ltr">
+            <span><kbd>Double-Click</kbd> Pronounce word</span>
+            <span><kbd>S</kbd> Speak selection</span>
+            <span><kbd>H</kbd> Highlight</span>
+            <span><kbd>P</kbd> Pen</span>
+            <span><kbd>E</kbd> Eraser</span>
+            <span><kbd>Ctrl+Shift+N</kbd> Second window</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Thumbnails Sidebar -->
+      <aside id="sidebar" class="sidebar hidden" dir="ltr">
+        <div class="sidebar-header">
+          <span>Pages</span>
+          <button id="btn-close-sidebar" class="icon-btn small" title="Close">
+            <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div id="thumb-list" class="thumb-list"></div>
+      </aside>
+
+      <!-- PDF Scroll Viewport -->
+      <main id="viewer-container" class="viewer-container hidden" dir="ltr">
+        <div id="pages-container" class="pages-container filter-normal"></div>
+      </main>
+    </div>
+
+    <!-- Floating Selection / Pronunciation Popover -->
+    <div id="pronounce-popover" class="pronounce-popover hidden" dir="ltr">
+      <div class="pop-top">
+        <div class="pop-word-wrap">
+          <span id="pop-word" class="pop-word"></span>
+          <span id="pop-phonetic" class="pop-phonetic"></span>
+        </div>
+        <div class="pop-controls">
+          <button id="pop-speak-uk" class="pop-btn" title="British pronunciation (UK)">
+            <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+            <span>UK</span>
+          </button>
+          <button id="pop-speak-us" class="pop-btn" title="American pronunciation (US)">
+            <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+            <span>US</span>
+          </button>
+          <button id="pop-speak-slow" class="pop-btn subtle" title="Slow pronunciation">0.75×</button>
+          <button id="pop-copy" class="pop-btn subtle" title="Copy text">
+            <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="pop-def-wrap" class="pop-def-wrap hidden">
+        <span id="pop-pos" class="pop-pos"></span>
+        <span id="pop-def" class="pop-def"></span>
+      </div>
+      <div id="pop-fa" class="pop-fa hidden" dir="rtl"></div>
+      <!-- On-demand AI Explain section (never called automatically) -->
+      <div id="pop-ai-result" class="pop-ai-result hidden">
+        <div class="pop-ai-head">
+          <span class="pop-ai-badge">
+            <svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
+            <span id="pop-ai-model">AI</span>
+          </span>
+          <div class="pop-ai-head-actions">
+            <button id="btn-ai-speak" class="ai-mini-btn" title="Listen to English explanation">
+              <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+              <span>Listen</span>
+            </button>
+            <button id="btn-ai-copy" class="ai-mini-btn" title="Copy explanation">
+              <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            </button>
+          </div>
+        </div>
+        <div id="pop-ai-en" class="pop-ai-en"></div>
+        <div id="pop-ai-note" class="pop-ai-note hidden"></div>
+        <div id="pop-ai-fa" class="pop-ai-fa hidden" dir="rtl"></div>
+      </div>
+      <div id="pop-ai-bar" class="pop-ai-bar">
+        <button id="btn-ai-explain" class="ai-btn" title="Ask AI to explain in English & Persian (on demand)">
+          <svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
+          <span id="btn-ai-label">Explain with AI</span>
+        </button>
+        <span id="pop-ai-error" class="pop-ai-error hidden"></span>
+      </div>
+    </div>
+
+    <!-- AI Settings Modal -->
+    <div id="settings-modal" class="modal-backdrop hidden" dir="ltr">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>AI Settings</h2>
+          <button id="btn-close-settings" class="icon-btn small" title="Close">
+            <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <label class="field">
+            <span>API Key</span>
+            <div class="input-row">
+              <input id="ai-key-input" type="password" placeholder="Enter your API key" autocomplete="off" />
+              <button id="btn-clear-key" class="ghost-btn small-btn hidden" type="button" title="Remove saved key">Clear</button>
+            </div>
+            <small id="ai-key-status" class="field-hint">Stored locally in ~/.config/pdfreader/state.json (chmod 600).</small>
+          </label>
+          <label class="field">
+            <span>Base URL (OpenAI-compatible)</span>
+            <input id="ai-url-input" type="text" placeholder="e.g. https://api.openai.com/v1 or http://localhost:11434/v1" />
+          </label>
+          <div class="field-grid">
+            <label class="field">
+              <span>Model</span>
+              <input id="ai-model-input" type="text" placeholder="e.g. model-name" />
+            </label>
+            <label class="field">
+              <span>Reasoning Effort</span>
+              <select id="ai-effort-input">
+                <option value="" selected>default (omit)</option>
+                <option value="none">none</option>
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+              </select>
+            </label>
+          </div>
+          <p class="field-hint">AI is only called when you click <strong>Explain with AI</strong>, and results are cached for the session.</p>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-cancel-settings" class="ghost-btn" type="button">Cancel</button>
+          <button id="btn-save-settings" class="primary-btn" type="button">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Floating Draggable Comment / English Essay Window (non-blocking) -->
+    <div id="comment-modal" class="comment-float hidden" dir="ltr">
+      <div id="comment-drag-handle" class="modal-header comment-drag-handle" title="Drag to move">
+        <div class="comment-head-left">
+          <svg class="drag-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>
+          <h2 id="comment-modal-title">Note / Essay</h2>
+          <span id="comment-word-count" class="wc-pill">0 words</span>
+        </div>
+        <button id="btn-close-comment" class="icon-btn small" title="Close">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body comment-body">
+          <input id="comment-task-input" class="comment-task-input" type="text" placeholder="Optional: paste the essay question / prompt here for Task Response feedback…" />
+          <textarea id="comment-text-input" class="comment-textarea" rows="8" spellcheck="false" placeholder="Write your note, answer, or English essay here… (Saved automatically per PDF, without modifying the file)"></textarea>
+
+          <div class="comment-ai-controls">
+            <div class="comment-ai-left">
+              <label class="band-label" for="comment-band-select">Target:</label>
+              <select id="comment-band-select" class="band-select">
+                <option value="6.0">Band 6.0</option>
+                <option value="6.5" selected>Band 6.5</option>
+                <option value="7.0">Band 7.0</option>
+                <option value="7.5">Band 7.5</option>
+                <option value="8.0">Band 8.0</option>
+              </select>
+              <button id="btn-comment-review" class="ai-btn review-btn" type="button" title="Check grammar & get English Band improvement tips (on demand)">
+                <svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
+                <span id="btn-comment-review-label">Check &amp; Improve (AI)</span>
+              </button>
+            </div>
+            <span id="comment-review-error" class="pop-ai-error hidden"></span>
+          </div>
+
+          <div id="comment-review" class="essay-review hidden">
+            <div class="review-top">
+              <span id="rev-band-badge" class="rev-band-badge"></span>
+              <span id="rev-model-badge" class="rev-model-badge"></span>
+            </div>
+            <p id="rev-summary-en" class="rev-text"></p>
+            <p id="rev-summary-fa" class="rev-text-fa hidden" dir="rtl"></p>
+
+            <div id="rev-grammar-sec" class="rev-section hidden">
+              <div class="rev-sec-title">Grammar &amp; Wording Fixes</div>
+              <ul id="rev-grammar-list" class="rev-grammar-list"></ul>
+            </div>
+
+            <div id="rev-tips-sec" class="rev-section hidden">
+              <div id="rev-tips-title" class="rev-sec-title">How to Improve</div>
+              <ul id="rev-tips-list" class="rev-tips-list"></ul>
+              <ul id="rev-tips-fa-list" class="rev-tips-fa-list hidden" dir="rtl"></ul>
+            </div>
+
+            <div id="rev-upgraded-sec" class="rev-section hidden">
+              <div class="rev-sec-head">
+                <span id="rev-upgraded-title" class="rev-sec-title">Upgraded Version</span>
+                <div class="pop-ai-head-actions">
+                  <button id="btn-rev-speak" class="ai-mini-btn" type="button" title="Listen to upgraded version">
+                    <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+                    <span>Listen</span>
+                  </button>
+                  <button id="btn-rev-copy" class="ai-mini-btn" type="button" title="Copy upgraded version">
+                    <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div id="rev-upgraded-text" class="rev-upgraded-box"></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer comment-footer">
+          <button id="btn-delete-comment" class="danger-ghost-btn" type="button">Delete</button>
+          <div class="comment-footer-right">
+            <span id="comment-save-hint" class="field-hint">Saved</span>
+            <button id="btn-done-comment" class="primary-btn" type="button">Done</button>
+          </div>
+        </div>
+    </div>
+
+    <!-- Subtle Toast -->
+    <div id="toast" class="toast hidden" dir="ltr"></div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
