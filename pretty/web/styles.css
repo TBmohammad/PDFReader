@@ -1491,3 +1491,48 @@ kbd {
   background: rgba(128, 128, 128, 0.48);
   background-clip: content-box;
 }
+
+/* About Modal */
+.about-card {
+  max-width: 420px;
+}
+.about-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.about-sub {
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.about-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+.about-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.about-row > span:first-child {
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+.about-credit-link {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+  word-break: break-all;
+  text-align: right;
+}
+.about-credit-link:hover {
+  text-decoration: underline;
+}

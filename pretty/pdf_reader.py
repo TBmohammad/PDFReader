@@ -1383,6 +1383,13 @@ class ReaderWindow(Adw.ApplicationWindow):
         action = msg.get("action")
         if action == "open_dialog":
             self._show_open_dialog()
+        elif action == "open_url":
+            url = msg.get("url", "")
+            if isinstance(url, str) and (url.startswith("https://") or url.startswith("http://")):
+                try:
+                    Gio.AppInfo.launch_default_for_uri(url, None)
+                except Exception:
+                    pass
         elif action == "new_window":
             path = msg.get("path") or self.current_file
             self.app_ref.open_window(path=path)

@@ -80,6 +80,7 @@ let readAllPages = false;
 let readingPage = 1;
 let readPendingNext = false;
 let readPendingSeg = null;
+let readCurrentSeg = null; // { pageNum, segments, idx }
 let readActiveHl = null; // { pageNum, rects: [{x, y, w, h}] }
 const readDoneByPage = new Map(); // pageNum -> [{x, y, w, h}]
 let activeReadSeq = 0;
@@ -114,8 +115,10 @@ const elBtnUndo = $('btn-undo');
 const elBtnRedo = $('btn-redo');
 const elBtnZoomFit = $('btn-zoom-fit');
 const elBtnAccent = $('btn-accent');
+const elBtnReadPrev = $('btn-read-prev');
 const elBtnRead = $('btn-read');
 const elReadLabel = $('read-label');
+const elBtnReadNext = $('btn-read-next');
 const elBtnReadRestart = $('btn-read-restart');
 const elBtnReadMenu = $('btn-read-menu');
 const elReadMenu = $('read-menu');
@@ -143,6 +146,7 @@ const elBtnAiExplain = $('btn-ai-explain');
 const elBtnAiLabel = $('btn-ai-label');
 const elPopAiError = $('pop-ai-error');
 const elSettingsModal = $('settings-modal');
+const elAboutModal = $('about-modal');
 const elAiKeyInput = $('ai-key-input');
 const elAiKeyStatus = $('ai-key-status');
 const elBtnClearKey = $('btn-clear-key');
@@ -1604,6 +1608,7 @@ function stopReading(quiet = false) {
   readAllPages = false;
   readPendingNext = false;
   readPendingSeg = null;
+  readCurrentSeg = null;
   readSessionId++;
   activeReadSeq = 0;
   clearInterval(readPollTimer);
@@ -1653,6 +1658,94 @@ function toggleReading() {
   if (!readingActive) startReading(true);
   else if (readingPaused) resumeReading();
   else pauseReading();
+}
+
+function skipPrevSegment() {
+  if (!readingActive || !pdfDoc) return;
+  const cur = readPendingSeg || readCurrentSeg;
+  clearInterval(readPollTimer);
+  readPollTimer = null;
+  clearTimeout(readNextTimer);
+  readNextTimer = null;
+  readSessionId++;
+  readingPaused = false;
+  readPendingNext = false;
+  readPendingSeg = null;
+  fetch('/api/tts/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+  updateReadButton();
+
+  if (cur && cur.idx > 0) {
+    readSegment(readSessionId, cur.pageNum, cur.segments, cur.idx - 1);
+  } else if (readingPage > 1) {
+    readDoneByPage.delete(readingPage);
+    renderPageReadHighlights(readingPage);
+    readingPage -= 1;
+    readDoneByPage.delete(readingPage);
+    renderPageReadHighlights(readingPage);
+    scrollToPage(readingPage, 0, true);
+    readPage(readSessionId, readingPage);
+  } else if (cur) {
+    readSegment(readSessionId, cur.pageNum, cur.segments, 0);
+  }
+}
+
+function skipReadPage(delta) {
+  if (!pdfDoc) return;
+  updateCurrentPageFromScroll();
+  const base = readingActive ? readingPage : currentPage;
+  const target = base + delta;
+  if (target < 1 || target > numPages) {
+    showToast(delta < 0 ? 'Already on first page' : 'Already on last page', 1400);
+    return;
+  }
+  const mode = readingActive ? readAllPages : true;
+  clearInterval(readPollTimer);
+  readPollTimer = null;
+  clearTimeout(readNextTimer);
+  readNextTimer = null;
+  readSessionId++;
+  readingActive = true;
+  readingPaused = false;
+  readPendingNext = false;
+  readPendingSeg = null;
+  readCurrentSeg = null;
+  readAllPages = mode;
+  readingPage = target;
+  fetch('/api/tts/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+  clearReadHighlights();
+  updateReadButton();
+  scrollToPage(target, 0, true);
+  readPage(readSessionId, target);
+}
+
+function skipNextSegment() {
+  if (!readingActive || !pdfDoc) return;
+  const cur = readPendingSeg || readCurrentSeg;
+  clearInterval(readPollTimer);
+  readPollTimer = null;
+  clearTimeout(readNextTimer);
+  readNextTimer = null;
+  readSessionId++;
+  readingPaused = false;
+  readPendingNext = false;
+  readPendingSeg = null;
+  fetch('/api/tts/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+  updateReadButton();
+
+  if (cur && cur.idx + 1 < cur.segments.length) {
+    const done = readDoneByPage.get(cur.pageNum) || [];
+    const curRects = cur.segments[cur.idx]?.rects || [];
+    if (curRects.length) readDoneByPage.set(cur.pageNum, done.concat(curRects));
+    readActiveHl = null;
+    readSegment(readSessionId, cur.pageNum, cur.segments, cur.idx + 1);
+  } else if (readAllPages && readingPage < numPages) {
+    readingPage += 1;
+    scrollToPage(readingPage, 0, true);
+    readPage(readSessionId, readingPage);
+  } else {
+    if (readAllPages) showToast('Finished reading document', 2000);
+    stopReading(true);
+  }
 }
 
 function restartReading() {
@@ -1905,6 +1998,7 @@ function startReading(readAll = true) {
   readingPaused = false;
   readPendingNext = false;
   readPendingSeg = null;
+  readCurrentSeg = null;
   readAllPages = !!readAll;
   readingPage = currentPage;
   updateReadButton();
@@ -1938,6 +2032,7 @@ async function readSegment(sid, pageNum, segments, idx) {
   }
   const seg = segments[idx];
   if (!seg) return;
+  readCurrentSeg = { pageNum, segments, idx };
 
   applySegmentHighlights(pageNum, segments, idx);
 
@@ -2456,9 +2551,17 @@ function toggleReadMenu(anchor) {
   elReadMenu.style.right = `${Math.max(10, Math.round(window.innerWidth - r.right))}px`;
   elReadMenu.classList.toggle('hidden');
 }
+elBtnReadPrev.addEventListener('click', () => {
+  elReadMenu.classList.add('hidden');
+  skipPrevSegment();
+});
 elBtnRead.addEventListener('click', () => {
   elReadMenu.classList.add('hidden');
   toggleReading();
+});
+elBtnReadNext.addEventListener('click', () => {
+  elReadMenu.classList.add('hidden');
+  skipNextSegment();
 });
 elBtnReadRestart.addEventListener('click', () => {
   elReadMenu.classList.add('hidden');
@@ -2479,6 +2582,10 @@ elReadMenu.querySelectorAll('button').forEach((btn) => {
     if (act === 'all') startReading(true);
     else if (act === 'page') startReading(false);
     else if (act === 'toggle') toggleReading();
+    else if (act === 'prev') skipPrevSegment();
+    else if (act === 'next') skipNextSegment();
+    else if (act === 'prev-page') skipReadPage(-1);
+    else if (act === 'next-page') skipReadPage(1);
     else if (act === 'restart') restartReading();
     else if (act === 'stop') stopReading(false);
     else if (act === 'settings') openSettingsModal();
@@ -2515,6 +2622,27 @@ function openSettingsModal() {
 function closeSettingsModal() {
   elSettingsModal.classList.add('hidden');
 }
+
+function openAboutModal() {
+  elAboutModal.classList.remove('hidden');
+}
+
+function closeAboutModal() {
+  elAboutModal.classList.add('hidden');
+}
+
+$('btn-about').addEventListener('click', openAboutModal);
+$('btn-close-about').addEventListener('click', closeAboutModal);
+$('btn-ok-about').addEventListener('click', closeAboutModal);
+elAboutModal.addEventListener('mousedown', (e) => {
+  if (e.target === elAboutModal) closeAboutModal();
+});
+document.querySelectorAll('[data-external-url]').forEach((a) => {
+  a.addEventListener('click', (e) => {
+    e.preventDefault();
+    postNative({ action: 'open_url', url: a.dataset.externalUrl });
+  });
+});
 
 $('btn-settings').addEventListener('click', openSettingsModal);
 $('btn-settings-welcome').addEventListener('click', openSettingsModal);
@@ -2675,6 +2803,7 @@ document.addEventListener('keydown', (e) => {
     if (sel) speakText(sel, prefs.accent, false);
   } else if (e.key === 'Escape') {
     closeSettingsModal();
+    closeAboutModal();
     hidePopover();
     elTimerMenu.classList.add('hidden');
     elReadMenu.classList.add('hidden');

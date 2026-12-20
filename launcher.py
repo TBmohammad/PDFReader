@@ -199,6 +199,16 @@ def main():
             hint.set_margin_top(2)
             box.append(hint)
 
+            credit = Gtk.Label()
+            credit.set_markup(
+                'Built by <a href="https://github.com/TBmohammad">github.com/TBmohammad</a>'
+                '  ·  <a href="https://github.com/TBmohammad/PDFReader">GitHub Repository</a>'
+            )
+            credit.add_css_class("ed-hint")
+            credit.set_justify(Gtk.Justification.CENTER)
+            credit.set_wrap(True)
+            box.append(credit)
+
             kc = Gtk.EventControllerKey.new()
             def on_key(_c, keyval, _code, _state):
                 k = (Gdk.keyval_name(keyval) or "").lower()

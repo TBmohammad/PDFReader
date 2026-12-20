@@ -104,9 +104,15 @@
         </div>
         <button id="btn-accent" class="pill-btn" title="Default pronunciation accent (click to switch)">UK</button>
         <div class="timer-wrap">
+          <button id="btn-read-prev" class="icon-btn small" title="Previous sentence">
+            <svg viewBox="0 0 24 24"><line x1="5" y1="5" x2="5" y2="19"/><polygon points="19 4 9 12 19 20 19 4"/></svg>
+          </button>
           <button id="btn-read" class="pill-btn read-btn" title="Read from this page onward (click: read/pause/resume | right-click: options)">
             <svg viewBox="0 0 24 24" class="mini-ico"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
             <span id="read-label">Read</span>
+          </button>
+          <button id="btn-read-next" class="icon-btn small" title="Skip to next sentence">
+            <svg viewBox="0 0 24 24"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
           </button>
           <button id="btn-read-restart" class="icon-btn small" title="Restart reading from this page">
             <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
@@ -126,6 +132,9 @@
         </button>
         <button id="btn-settings" class="icon-btn" title="Settings (Voice &amp; AI)">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+        <button id="btn-about" class="icon-btn" title="About PDFReader">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
         </button>
         <button id="btn-new-win" class="pill-btn accent-btn" title="Open same PDF in second window (Ctrl+Shift+N)">
           <svg viewBox="0 0 24 24" class="mini-ico"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
@@ -341,6 +350,38 @@
       </div>
     </div>
 
+    <!-- About Modal -->
+    <div id="about-modal" class="modal-backdrop hidden" dir="ltr">
+      <div class="modal-card about-card" role="dialog" aria-modal="true" aria-labelledby="about-title">
+        <div class="modal-header">
+          <h2 id="about-title">About PDFReader</h2>
+          <button id="btn-close-about" class="icon-btn small" title="Close">
+            <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body about-body">
+          <p class="about-sub">Modern Linux PDF reader for English study — v2.0</p>
+          <div class="about-meta">
+            <div class="about-row">
+              <span>Built by</span>
+              <a class="about-credit-link" href="https://github.com/TBmohammad" data-external-url="https://github.com/TBmohammad">https://github.com/TBmohammad</a>
+            </div>
+            <div class="about-row">
+              <span>Source code</span>
+              <a class="about-credit-link" href="https://github.com/TBmohammad/PDFReader" data-external-url="https://github.com/TBmohammad/PDFReader">https://github.com/TBmohammad/PDFReader</a>
+            </div>
+            <div class="about-row">
+              <span>License</span>
+              <span>MIT License</span>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-ok-about" class="primary-btn" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Floating Draggable Comment / English Essay Window (non-blocking) -->
     <div id="comment-modal" class="comment-float hidden" dir="ltr">
       <div id="comment-drag-handle" class="modal-header comment-drag-handle" title="Drag to move">
@@ -434,6 +475,10 @@
       <button data-read="page">Read this page only</button>
       <div class="menu-sep"></div>
       <button data-read="toggle">Pause / Resume</button>
+      <button data-read="prev">Previous sentence</button>
+      <button data-read="next">Next sentence</button>
+      <button data-read="prev-page">Previous page</button>
+      <button data-read="next-page">Next page</button>
       <button data-read="restart">Restart from this page</button>
       <button data-read="stop">Stop reading</button>
       <div class="menu-sep"></div>
