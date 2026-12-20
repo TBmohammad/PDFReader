@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,13 @@ AI_DEFAULTS = {
     "reasoningEffort": "",
 }
 VALID_EFFORTS = ("", "none", "minimal", "low", "medium", "high")
+TTS_DEFAULTS = {
+    "wordEngine": "auto",
+    "pageEngine": "auto",
+    "piperModel": "",
+    "pagePause": 1.0,
+}
+VALID_TTS_ENGINES = ("auto", "google", "edge", "piper", "espeak")
 
 
 class StateStore:
@@ -56,6 +64,7 @@ class StateStore:
                 "autoSpeak": False,
             },
             "ai": dict(AI_DEFAULTS),
+            "tts": dict(TTS_DEFAULTS),
         }
 
     def _load(self):
@@ -68,6 +77,7 @@ class StateStore:
             base["files"] = loaded.get("files", {})
             base["prefs"].update(loaded.get("prefs", {}))
             base["ai"].update(loaded.get("ai", {}))
+            base["tts"].update(loaded.get("tts", {}))
             return base
         except Exception:
             return self._default()
@@ -183,6 +193,38 @@ class StateStore:
                 ai["apiKey"] = api_key.strip()
             self._save_unlocked()
 
+    def get_tts_config(self) -> dict:
+        with self.lock:
+            t = dict(self.data.get("tts", {}))
+        we = t.get("wordEngine") if t.get("wordEngine") in VALID_TTS_ENGINES else "auto"
+        pe = t.get("pageEngine") if t.get("pageEngine") in VALID_TTS_ENGINES else "auto"
+        try:
+            pause = max(0.0, min(10.0, float(t.get("pagePause", 1.0))))
+        except Exception:
+            pause = 1.0
+        return {
+            "wordEngine": we,
+            "pageEngine": pe,
+            "piperModel": str(t.get("piperModel") or "").strip(),
+            "pagePause": pause,
+        }
+
+    def update_tts_config(self, word_engine=None, page_engine=None, piper_model=None, page_pause=None):
+        with self.lock:
+            t = self.data.setdefault("tts", dict(TTS_DEFAULTS))
+            if word_engine in VALID_TTS_ENGINES:
+                t["wordEngine"] = word_engine
+            if page_engine in VALID_TTS_ENGINES:
+                t["pageEngine"] = page_engine
+            if isinstance(piper_model, str):
+                t["piperModel"] = piper_model.strip()
+            if page_pause is not None:
+                try:
+                    t["pagePause"] = max(0.0, min(10.0, float(page_pause)))
+                except Exception:
+                    pass
+            self._save_unlocked()
+
     def load_comments(self, path: str) -> list[dict]:
         if not path or not self.comments_path.is_file():
             return []
@@ -212,13 +254,21 @@ class StateStore:
 
 
 class Services:
-    """Chunked TTS (Google TTS + espeak-ng fallback), dictionary, Persian translate, and AI tutor."""
+    """Multi-engine TTS (Google, Edge Neural, Piper offline, espeak-ng), dictionary, translate, and AI tutor."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
         self.play_seq = 0
+        self.playing = False
+        self.paused = False
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+        self.done_seq = 0
+        self.last_engine = ""
+        self.last_fallback = False
         self.ffplay = shutil.which("ffplay")
+        self.aplay = shutil.which("aplay")
         self.espeak = shutil.which("espeak-ng") or shutil.which("espeak")
         self.define_cache: dict[str, dict] = {}
         self.translate_cache: dict[str, dict] = {}
@@ -226,12 +276,111 @@ class Services:
         self.essay_cache: dict[str, dict] = {}
         self.cache_lock = threading.Lock()
 
+    @staticmethod
+    def _find_edge_cmd() -> list[str] | None:
+        for cand in (shutil.which("edge-tts"), str(Path.home() / ".local/bin/edge-tts")):
+            if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return [cand]
+        try:
+            __import__("edge_tts")
+            return [sys.executable, "-m", "edge_tts"]
+        except Exception:
+            return None
+
+    @staticmethod
+    def _find_piper_bin() -> str | None:
+        for cand in (
+            shutil.which("piper"),
+            shutil.which("piper-tts"),
+            str(Path.home() / ".local/bin/piper"),
+            str(Path.home() / ".local/bin/piper-tts"),
+        ):
+            if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+        return None
+
+    @staticmethod
+    def _find_piper_model(configured: str = "") -> str:
+        if configured:
+            p = os.path.expanduser(configured)
+            if os.path.isfile(p):
+                return p
+        for d in (
+            Path.home() / ".local/share/piper",
+            Path.home() / ".local/share/pdfreader/piper",
+            CONFIG_DIR / "piper",
+        ):
+            if d.is_dir():
+                for f in sorted(d.glob("*.onnx")):
+                    if f.is_file():
+                        return str(f)
+        return ""
+
+    def detect_engines(self, tts_cfg: dict | None = None) -> dict:
+        cfg = tts_cfg or {}
+        edge_ok = self._find_edge_cmd() is not None and bool(self.ffplay)
+        piper_bin = self._find_piper_bin()
+        piper_model = self._find_piper_model(cfg.get("piperModel", ""))
+        piper_ok = bool(piper_bin and piper_model and (self.ffplay or self.aplay))
+        return {
+            "google": bool(self.ffplay),
+            "edge": edge_ok,
+            "piper": piper_ok,
+            "piperBin": bool(piper_bin),
+            "piperModel": piper_model,
+            "espeak": bool(self.espeak),
+        }
+
+    def _wait_if_paused(self, seq: int) -> bool:
+        while not self._pause_event.is_set():
+            with self.lock:
+                if seq != self.play_seq:
+                    return False
+            self._pause_event.wait(0.1)
+        with self.lock:
+            return seq == self.play_seq
+
+    def pause_speech(self) -> bool:
+        with self.lock:
+            if not self.playing or self.paused:
+                return False
+            self.paused = True
+            self._pause_event.clear()
+            proc = self.proc
+        if proc and proc.poll() is None:
+            try:
+                os.kill(proc.pid, signal.SIGSTOP)
+            except OSError:
+                pass
+        return True
+
+    def resume_speech(self) -> bool:
+        with self.lock:
+            if not self.playing or not self.paused:
+                return False
+            self.paused = False
+            self._pause_event.set()
+            proc = self.proc
+        if proc and proc.poll() is None:
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+            except OSError:
+                pass
+        return True
+
     def stop_speech(self):
         with self.lock:
             self.play_seq += 1
+            self.playing = False
+            self.paused = False
+            self._pause_event.set()
             proc = self.proc
             self.proc = None
         if proc and proc.poll() is None:
+            try:
+                os.kill(proc.pid, signal.SIGCONT)
+            except Exception:
+                pass
             try:
                 proc.terminate()
                 proc.wait(timeout=0.3)
@@ -269,9 +418,11 @@ class Services:
                         buf = w[:max_len]
         if buf:
             chunks.append(buf)
-        return chunks[:8]
+        return chunks[:45]
 
     def _play_cmd_sync(self, cmd: list[str], seq: int):
+        if not self._wait_if_paused(seq):
+            return
         with self.lock:
             if seq != self.play_seq:
                 return
@@ -311,36 +462,176 @@ class Services:
             return None
         return None
 
-    def speak_async(self, text: str, accent: str = "en-GB", slow: bool = False):
-        clean = re.sub(r"\s+", " ", (text or "")).strip()[:1200]
+    def _synth_edge(self, text: str, accent: str, slow: bool) -> Path | None:
+        cmd = self._find_edge_cmd()
+        if not cmd:
+            return None
+        voice = "en-GB-SoniaNeural" if accent == "en-GB" else "en-US-AriaNeural"
+        rate = "-20%" if slow else "+0%"
+        key = hashlib.md5(f"edge:{voice}:{rate}:{text}".encode("utf-8")).hexdigest()
+        cached = TTS_CACHE_DIR / f"{key}.mp3"
+        if cached.exists() and cached.stat().st_size > 200:
+            return cached
+        tmp = cached.with_suffix(".tmp.mp3")
+        try:
+            r = subprocess.run(
+                [*cmd, "--voice", voice, f"--rate={rate}", "--text", text, "--write-media", str(tmp)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
+                os.replace(tmp, cached)
+                return cached
+        except Exception:
+            pass
+        tmp.unlink(missing_ok=True)
+        return None
+
+    def _synth_piper(self, text: str, model_path: str, slow: bool) -> Path | None:
+        pbin = self._find_piper_bin()
+        if not pbin or not model_path or not os.path.isfile(model_path):
+            return None
+        length_scale = "1.25" if slow else "1.0"
+        key = hashlib.md5(f"piper:{model_path}:{length_scale}:{text}".encode("utf-8")).hexdigest()
+        cached = TTS_CACHE_DIR / f"{key}.wav"
+        if cached.exists() and cached.stat().st_size > 200:
+            return cached
+        tmp = cached.with_suffix(".tmp.wav")
+        try:
+            r = subprocess.run(
+                [pbin, "--model", model_path, "--length_scale", length_scale, "--output_file", str(tmp)],
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45,
+            )
+            if r.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 200:
+                os.replace(tmp, cached)
+                return cached
+        except Exception:
+            pass
+        tmp.unlink(missing_ok=True)
+        return None
+
+    def _play_audio_file(self, path: Path, seq: int) -> bool:
+        if self.ffplay:
+            self._play_cmd_sync([self.ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)], seq)
+            return True
+        if self.aplay and path.suffix.lower() == ".wav":
+            self._play_cmd_sync([self.aplay, "-q", str(path)], seq)
+            return True
+        return False
+
+    def speak_async(self, text: str, accent: str = "en-GB", slow: bool = False,
+                    mode: str = "word", tts_cfg: dict | None = None,
+                    on_done=None, on_status=None) -> int:
+        clean = re.sub(r"-\s*\n\s*", "", text or "")
+        clean = re.sub(r"\s+", " ", clean).strip()[:12000]
         if not clean:
-            return
-        chunks = self._chunk_text(clean, 180)
+            if on_done:
+                on_done(False)
+            return self.play_seq
+
+        cfg = tts_cfg or dict(TTS_DEFAULTS)
+        pref = cfg.get("pageEngine" if mode == "page" else "wordEngine", "auto")
+        if pref == "auto":
+            order = ["edge", "piper", "google", "espeak"] if mode == "page" else ["google", "edge", "piper", "espeak"]
+        else:
+            fallbacks = ["google", "espeak"] if pref != "google" else ["espeak"]
+            order = [pref] + [e for e in fallbacks if e != pref]
+
+        piper_model = self._find_piper_model(cfg.get("piperModel", ""))
+
         self.stop_speech()
         with self.lock:
             seq = self.play_seq
+            self.playing = True
+            self.paused = False
+            self._pause_event.set()
+            self.last_engine = ""
+            self.last_fallback = False
+
+        def is_alive() -> bool:
+            with self.lock:
+                return seq == self.play_seq
+
+        def mark_used(eng: str):
+            is_fb = (pref != "auto" and eng != pref)
+            with self.lock:
+                if seq == self.play_seq:
+                    self.last_engine = eng
+                    self.last_fallback = is_fb
+            if on_status:
+                on_status(eng, is_fb)
 
         def worker():
-            if self.ffplay:
-                first = self._fetch_google_tts(chunks[0], accent, slow)
-                if first:
-                    self._play_cmd_sync([self.ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", str(first)], seq)
-                    for ch in chunks[1:]:
-                        with self.lock:
-                            if seq != self.play_seq:
-                                return
-                        mp3 = self._fetch_google_tts(ch, accent, slow)
-                        if mp3:
-                            self._play_cmd_sync([self.ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", str(mp3)], seq)
-                        elif self.espeak:
-                            v = "en-gb" if accent == "en-GB" else "en-us"
-                            self._play_cmd_sync([self.espeak, "-v", v, "-s", "120" if slow else "160", ch], seq)
-                    return
-            if self.espeak:
-                v = "en-gb" if accent == "en-GB" else "en-us"
-                self._play_cmd_sync([self.espeak, "-v", v, "-s", "120" if slow else "160", clean], seq)
+            used = None
+            try:
+                for eng in order:
+                    if not is_alive():
+                        return
+                    if eng == "edge" and self._find_edge_cmd() and self.ffplay:
+                        chunks = self._chunk_text(clean, 2400)
+                        first = self._synth_edge(chunks[0], accent, slow)
+                        if first:
+                            used = "edge"
+                            mark_used(used)
+                            self._play_audio_file(first, seq)
+                            for ch in chunks[1:]:
+                                if not self._wait_if_paused(seq):
+                                    return
+                                mp3 = self._synth_edge(ch, accent, slow)
+                                if mp3:
+                                    self._play_audio_file(mp3, seq)
+                            break
+                    elif eng == "piper" and self._find_piper_bin() and piper_model and (self.ffplay or self.aplay):
+                        chunks = self._chunk_text(clean, 2400)
+                        first = self._synth_piper(chunks[0], piper_model, slow)
+                        if first:
+                            used = "piper"
+                            mark_used(used)
+                            self._play_audio_file(first, seq)
+                            for ch in chunks[1:]:
+                                if not self._wait_if_paused(seq):
+                                    return
+                                wav = self._synth_piper(ch, piper_model, slow)
+                                if wav:
+                                    self._play_audio_file(wav, seq)
+                            break
+                    elif eng == "google" and self.ffplay:
+                        chunks = self._chunk_text(clean, 180)
+                        first = self._fetch_google_tts(chunks[0], accent, slow)
+                        if first:
+                            used = "google"
+                            mark_used(used)
+                            self._play_audio_file(first, seq)
+                            for ch in chunks[1:]:
+                                if not self._wait_if_paused(seq):
+                                    return
+                                mp3 = self._fetch_google_tts(ch, accent, slow)
+                                if mp3:
+                                    self._play_audio_file(mp3, seq)
+                                elif self.espeak:
+                                    v = "en-gb" if accent == "en-GB" else "en-us"
+                                    self._play_cmd_sync([self.espeak, "-v", v, "-s", "120" if slow else "160", ch], seq)
+                            break
+                    elif eng == "espeak" and self.espeak:
+                        used = "espeak"
+                        mark_used(used)
+                        v = "en-gb" if accent == "en-GB" else "en-us"
+                        self._play_cmd_sync([self.espeak, "-v", v, "-s", "120" if slow else "160", clean], seq)
+                        break
+            finally:
+                finished = False
+                with self.lock:
+                    if seq == self.play_seq:
+                        self.playing = False
+                        self.paused = False
+                        self._pause_event.set()
+                        self.done_seq = seq
+                        finished = used is not None
+                if on_done:
+                    on_done(finished)
 
         threading.Thread(target=worker, daemon=True).start()
+        return seq
 
     def define(self, word: str) -> dict:
         clean = re.sub(r"[^a-zA-Z'-]", "", (word or "").strip()).lower()

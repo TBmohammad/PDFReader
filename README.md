@@ -29,10 +29,11 @@ When you launch `PDFReader`, a clean chooser dialog lets you pick (or press `1` 
   - **`Neat`** toggle: RDP jitter removal, straight-line snap for underlines, and corner-preserving Chaikin curve smoothing.
   - **`Ink`** toggle: natural variable-width calligraphic ink (velocity-based for mouse, hardware pressure for stylus).
   - Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), color swatches, stroke width, and clear page.
-- **Instant Pronunciation & Dictionary (No AI):**
+- **Instant Pronunciation, Read Aloud & Dictionary (No AI):**
   - **Double-click** any word to hear it pronounced immediately.
   - Select any word or phrase for a floating popover with **UK**, **US**, **0.75× slow** playback, **Copy**, **IPA phonetic** + short English definition (Free Dictionary API), and **Persian translation**.
-  - Chunked audio playback reads long sentences completely (via Google TTS + `ffplay`, with automatic offline fallback to `espeak-ng`).
+  - **Read Aloud (toolbar `Read` button + dropdown):** Read the **current page** or **all pages (auto-next)** with automatic page scrolling and a configurable pause between pages (default `1.0s`).
+  - **Multi-Engine TTS (separate Word & Page engine settings):** Choose `Auto`, **Google TTS** (online), **Edge Neural TTS** (`edge-tts`, online, 1 request per page), **Piper Neural TTS** (100% offline, unlimited), or **espeak-ng** (offline fallback) in the ⚙️ Settings dialog. Missing or failing engines fall back gracefully.
 - **On-Demand AI Tutor (Any OpenAI-compatible API):**
   - **No provider or API key is bundled.** Configure any OpenAI-compatible Chat Completions endpoint (e.g. OpenAI, OpenRouter, Gemini, Groq, DeepSeek, or local Ollama at `http://localhost:11434/v1`) from the ⚙️ Settings dialog.
   - Never called automatically. Click **`Explain with AI`** on any selected word/sentence for a plain-English explanation, grammar/nuance tip, and natural Persian translation — with a **`Listen`** button to hear the English explanation aloud.
@@ -52,6 +53,9 @@ When you launch `PDFReader`, a clean chooser dialog lets you pick (or press `1` 
 - For **Pretty**: `gir1.2-webkit-6.0`
 - For **Efficient**: `gir1.2-poppler-0.18`, `python3-gi-cairo`
 - Optional for TTS audio: `ffmpeg` (`ffplay`) and/or `espeak-ng` (offline fallback)
+- Optional neural TTS engines (detected automatically if installed):
+  - **Edge Neural TTS** (online, natural voice, 1 request per page): `pipx install edge-tts` (or `pip install edge-tts`)
+  - **Piper Neural TTS** (100% offline, unlimited): install the `piper` binary in `PATH` (or `~/.local/bin/piper`) and place an `.onnx` voice model (plus its `.onnx.json`) in `~/.local/share/piper/`, or set the path directly in Settings.
 
 ```bash
 sudo apt update

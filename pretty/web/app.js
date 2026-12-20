@@ -70,6 +70,20 @@ let commentSaveTimer = null;
 let selectedText = '';
 let popRequestSeq = 0;
 let aiConfig = { baseUrl: '', model: '', reasoningEffort: '', hasApiKey: false };
+let ttsConfig = { wordEngine: 'auto', pageEngine: 'auto', piperModel: '', pagePause: 1.0 };
+let ttsStatus = { google: false, edge: false, piper: false, espeak: false };
+
+// Read Aloud state
+let readingActive = false;
+let readingPaused = false;
+let readAllPages = false;
+let readingPage = 1;
+let readPendingNext = false;
+let readPendingSeg = null;
+let activeReadSeq = 0;
+let readPollTimer = null;
+let readNextTimer = null;
+let readSessionId = 0;
 
 // Timer state
 let timerMode = 'stopwatch'; // 'stopwatch' | 'countdown'
@@ -98,6 +112,11 @@ const elBtnUndo = $('btn-undo');
 const elBtnRedo = $('btn-redo');
 const elBtnZoomFit = $('btn-zoom-fit');
 const elBtnAccent = $('btn-accent');
+const elBtnRead = $('btn-read');
+const elReadLabel = $('read-label');
+const elBtnReadRestart = $('btn-read-restart');
+const elBtnReadMenu = $('btn-read-menu');
+const elReadMenu = $('read-menu');
 const elBtnFilter = $('btn-filter');
 const elBtnSidebar = $('btn-sidebar');
 const elBtnTimer = $('btn-timer');
@@ -128,6 +147,11 @@ const elBtnClearKey = $('btn-clear-key');
 const elAiUrlInput = $('ai-url-input');
 const elAiModelInput = $('ai-model-input');
 const elAiEffortInput = $('ai-effort-input');
+const elTtsWordEngine = $('tts-word-engine');
+const elTtsPageEngine = $('tts-page-engine');
+const elTtsPiperModel = $('tts-piper-model');
+const elTtsPagePause = $('tts-page-pause');
+const elTtsStatusLine = $('tts-status-line');
 const elCommentModal = $('comment-modal');
 const elCommentTitle = $('comment-modal-title');
 const elCommentWC = $('comment-word-count');
@@ -304,7 +328,12 @@ function flushSaveState() {
   } catch (_) {}
 }
 
-window.addEventListener('pagehide', flushSaveState);
+window.addEventListener('pagehide', () => {
+  flushSaveState();
+  if (readingActive) {
+    try { navigator.sendBeacon('/api/tts/stop', '{}'); } catch (_) {}
+  }
+});
 window.addEventListener('beforeunload', flushSaveState);
 
 // ---------- PDF Loading & Virtualized Rendering ----------
@@ -320,6 +349,7 @@ function updateZoomLabel() {
 }
 
 async function openPdf(path, slot = SLOT) {
+  stopReading(true);
   hidePopover();
   if (currentFile) flushSaveState();
 
@@ -1466,7 +1496,7 @@ elBtnCommentReview.addEventListener('click', async () => {
 
 elBtnRevSpeak.addEventListener('click', () => {
   const txt = elRevUpgradedText.textContent.trim();
-  if (txt) speakText(txt, prefs.accent, false, elBtnRevSpeak);
+  if (txt) speakText(txt, prefs.accent, false, elBtnRevSpeak, 'page');
 });
 $('btn-rev-copy').addEventListener('click', async () => {
   const txt = elRevUpgradedText.textContent.trim();
@@ -1477,18 +1507,27 @@ $('btn-rev-copy').addEventListener('click', async () => {
   } catch (_) {}
 });
 
-// ---------- Pronunciation & Dictionary Popover ----------
-async function speakText(text, accent = prefs.accent, slow = false, triggerBtn = null) {
+// ---------- Pronunciation & Read Aloud ----------
+const ENGINE_NAMES = { edge: 'Edge TTS', piper: 'Piper', google: 'Google TTS', espeak: 'espeak-ng' };
+
+async function speakText(text, accent = prefs.accent, slow = false, triggerBtn = null, mode = 'word') {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return;
+  if (readingActive) stopReading(true);
   document.querySelectorAll('.pop-btn.speaking, .ai-mini-btn.speaking').forEach((b) => b.classList.remove('speaking'));
   if (triggerBtn) triggerBtn.classList.add('speaking');
   try {
-    const res = await fetch(`/api/tts?text=${encodeURIComponent(clean)}&accent=${encodeURIComponent(accent)}&slow=${slow ? 1 : 0}`);
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: clean, accent, slow, mode }),
+    });
     const data = await res.json();
     if (!data.ok) {
       showToast('Pronunciation failed');
-    } else if (data.source === 'offline') {
+    } else if (data.fallback) {
+      showToast(`Fallback to ${ENGINE_NAMES[data.engine] || data.engine}`, 1600);
+    } else if (data.engine === 'espeak') {
       showToast('Offline voice (espeak-ng)', 1200);
     }
   } catch (_) {
@@ -1496,6 +1535,347 @@ async function speakText(text, accent = prefs.accent, slow = false, triggerBtn =
   } finally {
     if (triggerBtn) setTimeout(() => triggerBtn.classList.remove('speaking'), 700);
   }
+}
+
+function updateReadButton() {
+  if (readingActive && readingPaused) {
+    elBtnRead.classList.remove('running');
+    elBtnRead.classList.add('paused');
+    elReadLabel.textContent = 'Resume';
+    elBtnRead.title = 'Resume reading from where you paused';
+  } else if (readingActive) {
+    elBtnRead.classList.remove('paused');
+    elBtnRead.classList.add('running');
+    elReadLabel.textContent = 'Pause';
+    elBtnRead.title = 'Pause reading aloud';
+  } else {
+    elBtnRead.classList.remove('running', 'paused');
+    elReadLabel.textContent = 'Read';
+    elBtnRead.title = 'Read from this page onward (click: read/pause/resume | right-click: options)';
+  }
+}
+
+function clearReadHighlights() {
+  document.querySelectorAll('.textLayer span.tts-active, .textLayer span.tts-read').forEach((sp) => {
+    sp.classList.remove('tts-active', 'tts-read');
+  });
+}
+
+function stopReading(quiet = false) {
+  const wasActive = readingActive;
+  readingActive = false;
+  readingPaused = false;
+  readAllPages = false;
+  readPendingNext = false;
+  readPendingSeg = null;
+  readSessionId++;
+  activeReadSeq = 0;
+  clearInterval(readPollTimer);
+  readPollTimer = null;
+  clearTimeout(readNextTimer);
+  readNextTimer = null;
+  clearReadHighlights();
+  updateReadButton();
+  if (wasActive) {
+    fetch('/api/tts/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+    if (!quiet) showToast('Reading stopped', 1200);
+  }
+}
+
+function pauseReading() {
+  if (!readingActive || readingPaused) return;
+  readingPaused = true;
+  if (readNextTimer) {
+    clearTimeout(readNextTimer);
+    readNextTimer = null;
+    readPendingNext = true;
+  } else {
+    fetch('/api/tts/pause', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+  }
+  updateReadButton();
+  showToast('Reading paused', 1200);
+}
+
+function resumeReading() {
+  if (!readingActive || !readingPaused) return;
+  readingPaused = false;
+  updateReadButton();
+  showToast('Reading resumed', 1200);
+  if (readPendingSeg) {
+    const p = readPendingSeg;
+    readPendingSeg = null;
+    readSegment(p.sid, p.pageNum, p.segments, p.idx);
+  } else if (readPendingNext) {
+    readPendingNext = false;
+    scheduleNextPage(readSessionId, 0.15);
+  } else {
+    fetch('/api/tts/resume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
+  }
+}
+
+function toggleReading() {
+  if (!readingActive) startReading(true);
+  else if (readingPaused) resumeReading();
+  else pauseReading();
+}
+
+function restartReading() {
+  if (!pdfDoc) return;
+  const mode = readingActive ? readAllPages : true;
+  stopReading(true);
+  startReading(mode);
+}
+
+async function extractPageText(pageNum) {
+  if (!pdfDoc || pageNum < 1 || pageNum > numPages) return '';
+  try {
+    const page = await pdfDoc.getPage(pageNum);
+    const tc = await page.getTextContent();
+    const raw = tc.items.map((it) => (it.str || '') + (it.hasEOL ? '\n' : ' ')).join('');
+    return raw.replace(/-\s*\n\s*/g, '').replace(/\s+/g, ' ').trim();
+  } catch (_) {
+    return '';
+  }
+}
+
+function splitTextToSentences(text) {
+  const clean = (text || '').replace(/-\s*\n\s*/g, '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const parts = clean.split(/(?<=[.!?]["')\]]*)\s+/);
+  const out = [];
+  let buf = '';
+  for (const part of parts) {
+    const cand = buf ? `${buf} ${part}` : part;
+    if (cand.length < 25) {
+      buf = cand;
+    } else if (part.length > 220) {
+      if (buf) {
+        out.push(buf);
+        buf = '';
+      }
+      let sbuf = '';
+      for (const w of part.split(/\s+/)) {
+        const sc = sbuf ? `${sbuf} ${w}` : w;
+        if (sc.length > 200 && sbuf) {
+          out.push(sbuf);
+          sbuf = w;
+        } else {
+          sbuf = sc;
+        }
+      }
+      if (sbuf) out.push(sbuf);
+    } else {
+      out.push(cand);
+      buf = '';
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+async function buildPageReadSegments(pageNum) {
+  if (!pdfDoc || pageNum < 1 || pageNum > numPages) return [];
+  await renderPage(pageNum);
+  let spans = [];
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const st = pageStates.get(pageNum);
+    if (st?.textLayer) {
+      spans = Array.from(st.textLayer.querySelectorAll('span')).filter(
+        (sp) => (sp.textContent || '').trim().length > 0
+      );
+      if (spans.length > 0) break;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  if (spans.length === 0) {
+    const fallback = await extractPageText(pageNum);
+    return splitTextToSentences(fallback).map((text) => ({ text, spans: [] }));
+  }
+
+  const segments = [];
+  let curText = '';
+  let curSpans = [];
+  const flush = () => {
+    const cleaned = curText.replace(/-\s+/g, '').replace(/\s+/g, ' ').trim();
+    if (cleaned) segments.push({ text: cleaned, spans: curSpans });
+    curText = '';
+    curSpans = [];
+  };
+
+  for (const sp of spans) {
+    const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!t) continue;
+    curText = curText ? `${curText} ${t}` : t;
+    curSpans.push(sp);
+    const endsSentence = /[.!?]["')\]]*$/.test(t);
+    const naturalBreak = curText.length >= 200 && /[,;:\u2014-]$/.test(t);
+    if ((endsSentence && curText.length >= 25) || naturalBreak || curText.length >= 260) {
+      flush();
+    }
+  }
+  flush();
+  return segments;
+}
+
+function applySegmentHighlights(segments, activeIdx) {
+  document.querySelectorAll('.textLayer span.tts-active').forEach((sp) => sp.classList.remove('tts-active'));
+  for (let i = 0; i < segments.length; i++) {
+    for (const sp of segments[i].spans) {
+      if (i < activeIdx) {
+        sp.classList.remove('tts-active');
+        sp.classList.add('tts-read');
+      } else if (i === activeIdx) {
+        sp.classList.remove('tts-read');
+        sp.classList.add('tts-active');
+      } else {
+        sp.classList.remove('tts-active', 'tts-read');
+      }
+    }
+  }
+  const firstActive = segments[activeIdx]?.spans?.[0];
+  if (firstActive) {
+    const vr = elViewer.getBoundingClientRect();
+    const sr = firstActive.getBoundingClientRect();
+    if (sr.top < vr.top + 36 || sr.bottom > vr.bottom - 36) {
+      firstActive.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+}
+
+function startReading(readAll = true) {
+  if (!pdfDoc) return;
+  updateCurrentPageFromScroll();
+  clearInterval(readPollTimer);
+  readPollTimer = null;
+  clearTimeout(readNextTimer);
+  readNextTimer = null;
+  clearReadHighlights();
+  readSessionId++;
+  readingActive = true;
+  readingPaused = false;
+  readPendingNext = false;
+  readPendingSeg = null;
+  readAllPages = !!readAll;
+  readingPage = currentPage;
+  updateReadButton();
+  readPage(readSessionId, readingPage);
+}
+
+async function readPage(sid, pageNum) {
+  if (!readingActive || sid !== readSessionId || !pdfDoc) return;
+  readingPage = pageNum;
+  const segments = await buildPageReadSegments(pageNum);
+  if (!readingActive || sid !== readSessionId) return;
+
+  if (!segments.length) {
+    if (readAllPages && pageNum < numPages) {
+      scheduleNextPage(sid, 0.3);
+    } else {
+      showToast('No readable text on this page', 2000);
+      stopReading(true);
+    }
+    return;
+  }
+
+  readSegment(sid, pageNum, segments, 0);
+}
+
+async function readSegment(sid, pageNum, segments, idx) {
+  if (!readingActive || sid !== readSessionId || !pdfDoc) return;
+  if (readingPaused) {
+    readPendingSeg = { sid, pageNum, segments, idx };
+    return;
+  }
+  const seg = segments[idx];
+  if (!seg) return;
+
+  applySegmentHighlights(segments, idx);
+
+  try {
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: seg.text, accent: prefs.accent, slow: false, mode: 'page' }),
+    });
+    const data = await res.json();
+    if (!readingActive || sid !== readSessionId) return;
+    if (!data.ok) {
+      showToast('No audio backend available', 2000);
+      stopReading(true);
+      return;
+    }
+    activeReadSeq = data.seq;
+    if (idx === 0 || data.fallback) {
+      const engName = ENGINE_NAMES[data.engine] || data.engine;
+      showToast(
+        data.fallback
+          ? `Page ${pageNum} · Fallback to ${engName}`
+          : `Reading page ${pageNum} · ${engName}`,
+        1800
+      );
+    }
+
+    clearInterval(readPollTimer);
+    readPollTimer = setInterval(async () => {
+      if (!readingActive || sid !== readSessionId) {
+        clearInterval(readPollTimer);
+        readPollTimer = null;
+        return;
+      }
+      try {
+        const sr = await fetch('/api/tts/status');
+        const st = await sr.json();
+        if (!readingActive || sid !== readSessionId) return;
+        if (!st.playing && !st.paused && st.doneSeq === activeReadSeq) {
+          clearInterval(readPollTimer);
+          readPollTimer = null;
+          for (const sp of seg.spans) {
+            sp.classList.remove('tts-active');
+            sp.classList.add('tts-read');
+          }
+          if (idx + 1 < segments.length) {
+            if (readingPaused) {
+              readPendingSeg = { sid, pageNum, segments, idx: idx + 1 };
+            } else {
+              readSegment(sid, pageNum, segments, idx + 1);
+            }
+          } else if (readAllPages && readingPage < numPages) {
+            const pauseSec = Math.max(0, Math.min(10, Number(ttsConfig.pagePause ?? 1)));
+            if (readingPaused) {
+              readPendingNext = true;
+            } else {
+              scheduleNextPage(sid, pauseSec);
+            }
+          } else {
+            if (readAllPages) showToast('Finished reading document', 2200);
+            stopReading(true);
+          }
+        }
+      } catch (_) {}
+    }, 250);
+  } catch (_) {
+    if (sid === readSessionId) {
+      showToast('Read aloud failed', 1800);
+      stopReading(true);
+    }
+  }
+}
+
+function scheduleNextPage(sid, delaySec) {
+  clearTimeout(readNextTimer);
+  readNextTimer = setTimeout(() => {
+    readNextTimer = null;
+    if (!readingActive || readingPaused || sid !== readSessionId || !pdfDoc) return;
+    if (readingPage >= numPages) {
+      showToast('Finished reading document', 2200);
+      stopReading(true);
+      return;
+    }
+    readingPage += 1;
+    scrollToPage(readingPage, 0, true);
+    readPage(sid, readingPage);
+  }, Math.max(100, Math.round(delaySec * 1000)));
 }
 
 function showPopoverForSelection(autoSpeak = false) {
@@ -1673,6 +2053,7 @@ $('btn-theme-welcome').addEventListener('click', () => {
 });
 
 $('btn-home').addEventListener('click', async () => {
+  stopReading(true);
   flushSaveState();
   hidePopover();
   elToolbar.classList.add('hidden');
@@ -1901,7 +2282,7 @@ elBtnAiExplain.addEventListener('click', async () => {
 elBtnAiSpeak.addEventListener('click', () => {
   const parts = [elPopAiEn.textContent.trim(), elPopAiNote.textContent.trim()].filter(Boolean);
   const full = parts.join(' ');
-  if (full) speakText(full, prefs.accent, false, elBtnAiSpeak);
+  if (full) speakText(full, prefs.accent, false, elBtnAiSpeak, 'page');
 });
 
 elBtnAiCopy.addEventListener('click', async () => {
@@ -1917,8 +2298,57 @@ elBtnAiCopy.addEventListener('click', async () => {
   } catch (_) {}
 });
 
+// Read Aloud toolbar controls
+function toggleReadMenu(anchor) {
+  const r = anchor.getBoundingClientRect();
+  elReadMenu.style.top = `${Math.round(r.bottom + 6)}px`;
+  elReadMenu.style.right = `${Math.max(10, Math.round(window.innerWidth - r.right))}px`;
+  elReadMenu.classList.toggle('hidden');
+}
+elBtnRead.addEventListener('click', () => {
+  elReadMenu.classList.add('hidden');
+  toggleReading();
+});
+elBtnReadRestart.addEventListener('click', () => {
+  elReadMenu.classList.add('hidden');
+  restartReading();
+});
+elBtnRead.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  toggleReadMenu(elBtnRead);
+});
+elBtnReadMenu.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleReadMenu(elBtnReadMenu);
+});
+elReadMenu.querySelectorAll('button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const act = btn.dataset.read;
+    elReadMenu.classList.add('hidden');
+    if (act === 'all') startReading(true);
+    else if (act === 'page') startReading(false);
+    else if (act === 'toggle') toggleReading();
+    else if (act === 'restart') restartReading();
+    else if (act === 'stop') stopReading(false);
+    else if (act === 'settings') openSettingsModal();
+  });
+});
+
 // Settings modal
+function renderTtsStatusLine() {
+  const m = (ok) => (ok ? '✓' : '✗');
+  elTtsStatusLine.textContent =
+    `Google ${m(ttsStatus.google)}  ·  edge-tts ${m(ttsStatus.edge)}  ·  Piper ${m(ttsStatus.piper)}  ·  espeak-ng ${m(ttsStatus.espeak)}` +
+    ' — Optional: pipx install edge-tts | piper + .onnx in ~/.local/share/piper/';
+}
+
 function openSettingsModal() {
+  elTtsWordEngine.value = ttsConfig.wordEngine || 'auto';
+  elTtsPageEngine.value = ttsConfig.pageEngine || 'auto';
+  elTtsPiperModel.value = ttsConfig.piperModel || '';
+  elTtsPagePause.value = String(ttsConfig.pagePause ?? 1);
+  renderTtsStatusLine();
+
   elAiKeyInput.value = '';
   elAiKeyInput.placeholder = aiConfig.hasApiKey ? '•••••••• (saved — leave blank to keep)' : 'Enter your API key';
   elBtnClearKey.classList.toggle('hidden', !aiConfig.hasApiKey);
@@ -1958,31 +2388,48 @@ elBtnClearKey.addEventListener('click', async () => {
 });
 
 $('btn-save-settings').addEventListener('click', async () => {
-  const payload = {
+  const ttsPayload = {
+    wordEngine: elTtsWordEngine.value,
+    pageEngine: elTtsPageEngine.value,
+    piperModel: elTtsPiperModel.value.trim(),
+    pagePause: Number(elTtsPagePause.value),
+  };
+  const aiPayload = {
     baseUrl: elAiUrlInput.value.trim(),
     model: elAiModelInput.value.trim(),
     reasoningEffort: elAiEffortInput.value,
   };
   if (elAiKeyInput.value.trim()) {
-    payload.apiKey = elAiKeyInput.value.trim();
+    aiPayload.apiKey = elAiKeyInput.value.trim();
   }
-  const res = await fetch('/api/ai-config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (data.ok && data.ai) {
-    aiConfig = data.ai;
-    closeSettingsModal();
-    showToast('AI settings saved');
-  }
+  const [ttsRes, aiRes] = await Promise.all([
+    fetch('/api/tts-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(ttsPayload),
+    }),
+    fetch('/api/ai-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(aiPayload),
+    }),
+  ]);
+  const ttsData = await ttsRes.json();
+  const aiData = await aiRes.json();
+  if (ttsData.ok && ttsData.tts) ttsConfig = ttsData.tts;
+  if (ttsData.ok && ttsData.ttsStatus) ttsStatus = ttsData.ttsStatus;
+  if (aiData.ok && aiData.ai) aiConfig = aiData.ai;
+  closeSettingsModal();
+  showToast('Settings saved');
 });
 
 // Close menus on outside click
 document.addEventListener('mousedown', (e) => {
   if (!elTimerMenu.contains(e.target) && !elBtnTimer.contains(e.target)) {
     elTimerMenu.classList.add('hidden');
+  }
+  if (!elReadMenu.contains(e.target) && !elBtnRead.contains(e.target) && !elBtnReadMenu.contains(e.target)) {
+    elReadMenu.classList.add('hidden');
   }
   if (!elPopover.contains(e.target) && !elViewer.contains(e.target)) {
     hidePopover();
@@ -2079,6 +2526,7 @@ document.addEventListener('keydown', (e) => {
     closeSettingsModal();
     hidePopover();
     elTimerMenu.classList.add('hidden');
+    elReadMenu.classList.add('hidden');
     if (activeTool !== 'select') setTool('select');
   } else if (e.key === 'ArrowLeft') {
     scrollToPage(currentPage - 1, 0, true);
@@ -2094,6 +2542,8 @@ async function init() {
     const data = await res.json();
     prefs = { ...prefs, ...(data.prefs || {}) };
     if (data.ai) aiConfig = { ...aiConfig, ...data.ai };
+    if (data.tts) ttsConfig = { ...ttsConfig, ...data.tts };
+    if (data.ttsStatus) ttsStatus = { ...ttsStatus, ...data.ttsStatus };
     applyTheme(prefs.theme);
     applyAccent(prefs.accent);
     applyFilter(prefs.pageFilter);

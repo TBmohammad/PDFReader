@@ -359,6 +359,16 @@ input::placeholder, textarea::placeholder {
   color: #ef4444;
   border-color: rgba(239, 68, 68, 0.45);
 }
+.read-btn.running {
+  color: #22c55e;
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.12);
+}
+.read-btn.paused {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+}
 .popover-menu {
   position: fixed;
   background: var(--bg-glass);
@@ -745,6 +755,15 @@ kbd {
   background: rgba(99, 102, 241, 0.34);
   color: transparent;
 }
+.page-wrapper .textLayer span.tts-read {
+  background: rgba(34, 197, 94, 0.22);
+  border-radius: 3px;
+}
+.page-wrapper .textLayer span.tts-active {
+  background: rgba(250, 204, 21, 0.42);
+  box-shadow: 0 2px 0 rgba(245, 158, 11, 0.9);
+  border-radius: 3px;
+}
 
 /* Drawing overlay canvas */
 .draw-canvas {
@@ -1098,6 +1117,20 @@ kbd {
   display: flex;
   flex-direction: column;
   gap: 13px;
+}
+.settings-card {
+  max-width: 480px;
+}
+.settings-body {
+  max-height: 70vh;
+  overflow-y: auto;
+}
+.settings-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent);
 }
 .field {
   display: flex;

@@ -101,16 +101,20 @@
           <button id="btn-timer-reset" class="icon-btn small timer-reset-btn" title="Reset timer">
             <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
           </button>
-          <div id="timer-menu" class="popover-menu hidden" dir="ltr">
-            <button data-timer="stopwatch">Stopwatch (count up)</button>
-            <button data-timer="1200">20 min (Reading / Task 1)</button>
-            <button data-timer="2400">40 min (Writing Task 2)</button>
-            <button data-timer="3600">60 min (Full section)</button>
-            <div class="menu-sep"></div>
-            <button data-timer="reset">Reset</button>
-          </div>
         </div>
         <button id="btn-accent" class="pill-btn" title="Default pronunciation accent (click to switch)">UK</button>
+        <div class="timer-wrap">
+          <button id="btn-read" class="pill-btn read-btn" title="Read from this page onward (click: read/pause/resume | right-click: options)">
+            <svg viewBox="0 0 24 24" class="mini-ico"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+            <span id="read-label">Read</span>
+          </button>
+          <button id="btn-read-restart" class="icon-btn small" title="Restart reading from this page">
+            <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>
+          <button id="btn-read-menu" class="icon-btn small" title="Read Aloud options">
+            <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+        </div>
         <button id="btn-filter" class="icon-btn" title="Page filter (Normal / Warm / Dark)">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor" stroke="none"/></svg>
         </button>
@@ -120,7 +124,7 @@
         <button id="btn-fullscreen" class="icon-btn" title="Fullscreen (F11)">
           <svg id="ico-fs" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
         </button>
-        <button id="btn-settings" class="icon-btn" title="AI Settings">
+        <button id="btn-settings" class="icon-btn" title="Settings (Voice &amp; AI)">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
         <button id="btn-new-win" class="pill-btn accent-btn" title="Open same PDF in second window (Ctrl+Shift+N)">
@@ -157,7 +161,7 @@
               <span>Open PDF</span>
             </button>
             <button id="btn-theme-welcome" class="ghost-btn">Toggle theme</button>
-            <button id="btn-settings-welcome" class="ghost-btn">AI Settings</button>
+            <button id="btn-settings-welcome" class="ghost-btn">Settings</button>
           </div>
 
           <p class="drop-hint">Or drag and drop a PDF anywhere onto this window. Annotations are temporary and never modify your original file.</p>
@@ -252,16 +256,53 @@
       </div>
     </div>
 
-    <!-- AI Settings Modal -->
+    <!-- Settings Modal (Voice / TTS & AI) -->
     <div id="settings-modal" class="modal-backdrop hidden" dir="ltr">
-      <div class="modal-card">
+      <div class="modal-card settings-card">
         <div class="modal-header">
-          <h2>AI Settings</h2>
+          <h2>Settings</h2>
           <button id="btn-close-settings" class="icon-btn small" title="Close">
             <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
-        <div class="modal-body">
+        <div class="modal-body settings-body">
+          <div class="settings-section-title">Voice / Read Aloud (TTS)</div>
+          <div class="field-grid">
+            <label class="field">
+              <span>Word Engine</span>
+              <select id="tts-word-engine">
+                <option value="auto">Auto (Google → Edge → Piper → Offline)</option>
+                <option value="google">Google TTS (online)</option>
+                <option value="edge">Edge Neural TTS (online)</option>
+                <option value="piper">Piper Neural TTS (offline)</option>
+                <option value="espeak">espeak-ng (offline)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Page / Book Engine</span>
+              <select id="tts-page-engine">
+                <option value="auto">Auto (Edge → Piper → Google → Offline)</option>
+                <option value="edge">Edge Neural TTS (online)</option>
+                <option value="piper">Piper Neural TTS (offline)</option>
+                <option value="google">Google TTS (online)</option>
+                <option value="espeak">espeak-ng (offline)</option>
+              </select>
+            </label>
+          </div>
+          <div class="field-grid">
+            <label class="field">
+              <span>Piper Model (.onnx path)</span>
+              <input id="tts-piper-model" type="text" placeholder="Auto-detects ~/.local/share/piper/*.onnx" />
+            </label>
+            <label class="field">
+              <span>Pause Between Pages (s)</span>
+              <input id="tts-page-pause" type="number" min="0" max="10" step="0.5" value="1" />
+            </label>
+          </div>
+          <div id="tts-status-line" class="field-hint">Detecting engines…</div>
+
+          <div class="menu-sep"></div>
+          <div class="settings-section-title">AI Tutor (OpenAI-compatible)</div>
           <label class="field">
             <span>API Key</span>
             <div class="input-row">
@@ -377,6 +418,26 @@
             <button id="btn-done-comment" class="primary-btn" type="button">Done</button>
           </div>
         </div>
+    </div>
+
+    <!-- Floating Toolbar Menus (outside .toolbar so backdrop-filter/overflow never clips them) -->
+    <div id="timer-menu" class="popover-menu hidden" dir="ltr">
+      <button data-timer="stopwatch">Stopwatch (count up)</button>
+      <button data-timer="1200">20 min (Reading / Task 1)</button>
+      <button data-timer="2400">40 min (Writing Task 2)</button>
+      <button data-timer="3600">60 min (Full section)</button>
+      <div class="menu-sep"></div>
+      <button data-timer="reset">Reset</button>
+    </div>
+    <div id="read-menu" class="popover-menu hidden" dir="ltr">
+      <button data-read="all">Read from this page (onward)</button>
+      <button data-read="page">Read this page only</button>
+      <div class="menu-sep"></div>
+      <button data-read="toggle">Pause / Resume</button>
+      <button data-read="restart">Restart from this page</button>
+      <button data-read="stop">Stop reading</button>
+      <div class="menu-sep"></div>
+      <button data-read="settings">Voice &amp; AI settings…</button>
     </div>
 
     <!-- Subtle Toast -->

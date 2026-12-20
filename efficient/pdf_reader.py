@@ -5,6 +5,7 @@ Ultra-fast, ~40-60 MB RAM, zero WebKit/Electron, zero external PDF.js.
 """
 
 import os
+import re
 import sys
 import time
 import uuid
@@ -487,6 +488,10 @@ entry:focus-within {
   color: #f87171;
   border-color: rgba(248, 113, 113, 0.45);
 }
+.read-paused {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.45);
+}
 .page-entry {
   font-size: 12.5px;
   font-weight: 600;
@@ -530,6 +535,16 @@ class ReaderWindow(Adw.ApplicationWindow):
         self._timer_sec = 0
         self._timer_init = 0
         self._timer_src = None
+
+        # Read Aloud state
+        self._reading_active = False
+        self._reading_paused = False
+        self._read_all = False
+        self._reading_page = 1
+        self._read_pending_next = False
+        self._read_pending_seg = None
+        self._read_next_timer = None
+        self._read_session_id = 0
 
         prefs = self.state.get_prefs()
         self.accent = prefs.get("accent", "en-GB")
@@ -648,7 +663,7 @@ class ReaderWindow(Adw.ApplicationWindow):
         b_theme = Gtk.Button(label="Toggle theme")
         b_theme.add_css_class("ghost-cta")
         b_theme.connect("clicked", lambda *_: self.toggle_theme())
-        b_ai = Gtk.Button(label="AI Settings")
+        b_ai = Gtk.Button(label="Settings")
         b_ai.add_css_class("ghost-cta")
         b_ai.connect("clicked", lambda *_: self.open_settings())
         for b in (b_open, b_theme, b_ai):
@@ -925,11 +940,42 @@ class ReaderWindow(Adw.ApplicationWindow):
         self.btn_accent.connect("clicked", self._on_toggle_accent)
         tb.append(self.btn_accent)
 
+        self.btn_read = Gtk.Button(label="Read")
+        self.btn_read.add_css_class("flat-pill")
+        self.btn_read.set_tooltip_text("Read from current page onward (click: read / pause / resume)")
+        self.btn_read.connect("clicked", lambda *_: self.toggle_reading())
+        tb.append(self.btn_read)
+
+        self.btn_read_restart = icon_btn(
+            "view-refresh-symbolic",
+            "Restart reading from this page",
+            lambda *_: self.restart_reading(),
+        )
+        tb.append(self.btn_read_restart)
+
+        r_menu = Gio.Menu()
+        r_menu.append("Read from this page (onward)", "win.read-action('all')")
+        r_menu.append("Read this page only", "win.read-action('page')")
+        r_menu.append("Pause / Resume", "win.read-action('toggle')")
+        r_menu.append("Restart from this page", "win.read-action('restart')")
+        r_menu.append("Stop reading", "win.read-action('stop')")
+        r_menu.append("Voice & AI settings…", "win.read-action('settings')")
+        mb_read = Gtk.MenuButton()
+        mb_read.set_icon_name("pan-down-symbolic")
+        mb_read.add_css_class("flat")
+        mb_read.set_tooltip_text("Read Aloud options")
+        mb_read.set_menu_model(r_menu)
+        tb.append(mb_read)
+
+        act_ra = Gio.SimpleAction.new("read-action", GLib.VariantType.new("s"))
+        act_ra.connect("activate", self._on_read_action)
+        self.add_action(act_ra)
+
         tb.append(icon_btn("night-light-symbolic", "Page filter (Normal / Warm / Dark)", self._on_cycle_filter))
         tb.append(icon_btn("weather-clear-night-symbolic", "Toggle light / dark theme", lambda *_: self.toggle_theme()))
         self.btn_fs = icon_btn("view-fullscreen-symbolic", "Fullscreen (F11)", lambda *_: self.toggle_fullscreen())
         tb.append(self.btn_fs)
-        tb.append(icon_btn("emblem-system-symbolic", "AI Settings", lambda *_: self.open_settings()))
+        tb.append(icon_btn("emblem-system-symbolic", "Settings (Voice & AI)", lambda *_: self.open_settings()))
 
         b_2nd = Gtk.Button(label="2nd")
         b_2nd.add_css_class("accent-pill")
@@ -1011,6 +1057,7 @@ class ReaderWindow(Adw.ApplicationWindow):
         return False
 
     def open_pdf(self, path: str):
+        self.stop_reading(quiet=True)
         abs_p = os.path.abspath(path)
         if not os.path.isfile(abs_p):
             self.toast("PDF file not found")
@@ -1065,6 +1112,7 @@ class ReaderWindow(Adw.ApplicationWindow):
         self.app_ref.open_window(path=self.current_file)
 
     def go_home(self):
+        self.stop_reading(quiet=True)
         self._save_state_now()
         if self._comment_win:
             self._comment_win.close()
@@ -1298,7 +1346,297 @@ class ReaderWindow(Adw.ApplicationWindow):
             self.state.save_comments(self.current_file, self.viewer.comments)
 
     def open_settings(self):
-        AISettingsDialog(self, self.state, self.toast).present()
+        AISettingsDialog(self, self.state, self.services, self.toast).present()
+
+    # ---------- Read Aloud ----------
+    def _on_read_action(self, _action, param):
+        val = param.get_string()
+        if val == "all":
+            self.start_reading(True)
+        elif val == "page":
+            self.start_reading(False)
+        elif val == "toggle":
+            self.toggle_reading()
+        elif val == "restart":
+            self.restart_reading()
+        elif val == "stop":
+            self.stop_reading()
+        elif val == "settings":
+            self.open_settings()
+
+    def _update_read_btn(self):
+        if self._reading_active and self._reading_paused:
+            self.btn_read.set_label("Resume")
+            self.btn_read.remove_css_class("timer-running")
+            self.btn_read.add_css_class("read-paused")
+            self.btn_read.set_tooltip_text("Resume reading from where you paused")
+        elif self._reading_active:
+            self.btn_read.set_label("Pause")
+            self.btn_read.remove_css_class("read-paused")
+            self.btn_read.add_css_class("timer-running")
+            self.btn_read.set_tooltip_text("Pause reading aloud")
+        else:
+            self.btn_read.set_label("Read")
+            self.btn_read.remove_css_class("timer-running")
+            self.btn_read.remove_css_class("read-paused")
+            self.btn_read.set_tooltip_text("Read from current page onward (click: read / pause / resume)")
+
+    def stop_reading(self, quiet: bool = False):
+        was_active = self._reading_active
+        self._reading_active = False
+        self._reading_paused = False
+        self._read_all = False
+        self._read_pending_next = False
+        self._read_pending_seg = None
+        self._read_session_id += 1
+        if self._read_next_timer:
+            GLib.source_remove(self._read_next_timer)
+            self._read_next_timer = None
+        self.services.stop_speech()
+        self.viewer.clear_read_highlights()
+        self._update_read_btn()
+        if was_active and not quiet:
+            self.toast("Reading stopped", 1)
+
+    def pause_reading(self):
+        if not self._reading_active or self._reading_paused:
+            return
+        self._reading_paused = True
+        if self._read_next_timer:
+            GLib.source_remove(self._read_next_timer)
+            self._read_next_timer = None
+            self._read_pending_next = True
+        else:
+            self.services.pause_speech()
+        self._update_read_btn()
+        self.toast("Reading paused", 1)
+
+    def resume_reading(self):
+        if not self._reading_active or not self._reading_paused:
+            return
+        self._reading_paused = False
+        self._update_read_btn()
+        self.toast("Reading resumed", 1)
+        if self._read_pending_seg:
+            sid, page_num, segments, idx = self._read_pending_seg
+            self._read_pending_seg = None
+            self._read_segment(sid, page_num, segments, idx)
+        elif self._read_pending_next:
+            self._read_pending_next = False
+            self._schedule_next_page(self._read_session_id, 0.15)
+        else:
+            self.services.resume_speech()
+
+    def toggle_reading(self):
+        if not self._reading_active:
+            self.start_reading(True)
+        elif self._reading_paused:
+            self.resume_reading()
+        else:
+            self.pause_reading()
+
+    def restart_reading(self):
+        if not self.viewer.doc:
+            return
+        mode = self._read_all if self._reading_active else True
+        self.stop_reading(quiet=True)
+        self.start_reading(mode)
+
+    def start_reading(self, read_all: bool = True):
+        if not self.viewer.doc:
+            return
+        if self._read_next_timer:
+            GLib.source_remove(self._read_next_timer)
+            self._read_next_timer = None
+        self._read_session_id += 1
+        self._reading_active = True
+        self._reading_paused = False
+        self._read_pending_next = False
+        self._read_pending_seg = None
+        self._read_all = bool(read_all)
+        self._reading_page = self.viewer.current_page
+        self.viewer.clear_read_highlights()
+        self._update_read_btn()
+        self._read_page(self._read_session_id, self._reading_page)
+
+    @staticmethod
+    def _extract_page_segments(page) -> list[tuple[str, list[tuple[float, float, float, float]]]]:
+        try:
+            raw = page.get_text() or ""
+        except Exception:
+            return []
+        if not raw.strip():
+            return []
+        char_rects = None
+        try:
+            ok, rects = page.get_text_layout()
+            if ok and rects:
+                char_rects = rects
+        except Exception:
+            char_rects = None
+
+        # Split raw text into sentence spans (preserving indices into char_rects)
+        spans: list[tuple[int, int]] = []
+        start = 0
+        for m in re.finditer(r"[.!?][\"')\]]*(?:\s+|$)", raw):
+            end = m.end()
+            seg_len = end - start
+            if seg_len >= 25 or m.end() == len(raw):
+                spans.append((start, end))
+                start = end
+        if start < len(raw):
+            spans.append((start, len(raw)))
+
+        # Break overly long spans (> 240 chars) at natural boundaries
+        final_spans: list[tuple[int, int]] = []
+        for s, e in spans:
+            while e - s > 240:
+                window = raw[s:s + 220]
+                cut = max(window.rfind("; "), window.rfind(", "), window.rfind(" "))
+                if cut < 40:
+                    cut = 220
+                else:
+                    cut += 1
+                final_spans.append((s, s + cut))
+                s += cut
+            if e > s:
+                final_spans.append((s, e))
+
+        segments: list[tuple[str, list[tuple[float, float, float, float]]]] = []
+        for s, e in final_spans:
+            clean = re.sub(r"-\s*\n\s*", "", raw[s:e])
+            clean = re.sub(r"\s+", " ", clean).strip()
+            if not clean:
+                continue
+            merged: list[tuple[float, float, float, float]] = []
+            if char_rects is not None:
+                cur = None
+                limit = min(e, len(char_rects))
+                for i in range(s, limit):
+                    if raw[i].isspace():
+                        continue
+                    r = char_rects[i]
+                    if r.x2 <= r.x1 or r.y2 <= r.y1:
+                        continue
+                    if cur is not None and abs(r.y1 - cur[1]) <= 4.0 and r.x1 >= cur[0] - 4.0:
+                        cur = (min(cur[0], r.x1), min(cur[1], r.y1), max(cur[2], r.x2), max(cur[3], r.y2))
+                    else:
+                        if cur is not None:
+                            merged.append(cur)
+                        cur = (r.x1, r.y1, r.x2, r.y2)
+                if cur is not None:
+                    merged.append(cur)
+            segments.append((clean, merged))
+        return segments
+
+    def _read_page(self, sid: int, page_num: int):
+        if not self._reading_active or sid != self._read_session_id or not self.viewer.doc:
+            return
+        self._reading_page = page_num
+        try:
+            segments = self._extract_page_segments(self.viewer.doc.get_page(page_num - 1))
+        except Exception:
+            segments = []
+
+        if not segments:
+            if self._read_all and page_num < self.viewer.num_pages:
+                self._schedule_next_page(sid, 0.3)
+            else:
+                self.toast("No readable text on this page", 2)
+                self.stop_reading(quiet=True)
+            return
+
+        self._read_segment(sid, page_num, segments, 0)
+
+    def _read_segment(
+        self,
+        sid: int,
+        page_num: int,
+        segments: list[tuple[str, list[tuple[float, float, float, float]]]],
+        idx: int,
+    ):
+        if not self._reading_active or sid != self._read_session_id or not self.viewer.doc:
+            return
+        if self._reading_paused:
+            self._read_pending_seg = (sid, page_num, segments, idx)
+            return
+
+        text, active_rects = segments[idx]
+        done_rects: list[tuple[float, float, float, float]] = []
+        for j in range(idx):
+            done_rects.extend(segments[j][1])
+        self.viewer.set_read_highlight(page_num, active_rects, done_rects)
+
+        tts_cfg = self.state.get_tts_config()
+        pref = tts_cfg.get("pageEngine", "auto")
+
+        def on_status(eng: str, is_fb: bool):
+            if idx > 0 and not is_fb:
+                return
+            def _show():
+                if not self._reading_active or sid != self._read_session_id:
+                    return False
+                names = {"edge": "Edge TTS", "piper": "Piper", "google": "Google TTS", "espeak": "espeak-ng"}
+                label = names.get(eng, eng)
+                if is_fb:
+                    self.toast(f"Fallback to {label} ({pref} unavailable)", 2)
+                else:
+                    self.toast(f"Reading page {page_num} · {label}", 2)
+                return False
+            GLib.idle_add(_show)
+
+        def on_done(finished: bool):
+            def _after():
+                if not self._reading_active or sid != self._read_session_id:
+                    return False
+                if not finished:
+                    self.stop_reading(quiet=True)
+                    return False
+                completed_done = done_rects + active_rects
+                self.viewer.set_read_highlight(page_num, [], completed_done)
+                if idx + 1 < len(segments):
+                    if self._reading_paused:
+                        self._read_pending_seg = (sid, page_num, segments, idx + 1)
+                    else:
+                        self._read_segment(sid, page_num, segments, idx + 1)
+                elif self._read_all and self._reading_page < self.viewer.num_pages:
+                    pause_sec = self.state.get_tts_config().get("pagePause", 1.0)
+                    if self._reading_paused:
+                        self._read_pending_next = True
+                    else:
+                        self._schedule_next_page(sid, pause_sec)
+                else:
+                    if self._read_all:
+                        self.toast("Finished reading document", 2)
+                    self.stop_reading(quiet=True)
+                return False
+            GLib.idle_add(_after)
+
+        self.services.speak_async(
+            text, self.accent, False, mode="page", tts_cfg=tts_cfg,
+            on_done=on_done, on_status=on_status,
+        )
+
+    def _schedule_next_page(self, sid: int, delay_sec: float):
+        if self._read_next_timer:
+            GLib.source_remove(self._read_next_timer)
+        ms = max(100, int(round(max(0.0, delay_sec) * 1000)))
+
+        def _advance():
+            self._read_next_timer = None
+            if not self._reading_active or self._reading_paused or sid != self._read_session_id or not self.viewer.doc:
+                return False
+            nxt = self._reading_page + 1
+            if nxt > self.viewer.num_pages:
+                self.toast("Finished reading document", 2)
+                self.stop_reading(quiet=True)
+                return False
+            self._reading_page = nxt
+            self.viewer.scroll_to_page(nxt)
+            self._read_page(sid, nxt)
+            return False
+
+        self._read_next_timer = GLib.timeout_add(ms, _advance)
 
     # ---------- Timer ----------
     def _render_timer(self):
@@ -1402,7 +1740,9 @@ class ReaderWindow(Adw.ApplicationWindow):
         if name in ("c", "5"):
             self._set_tool("comment"); return True
         if name == "s" and self.viewer.sel_text:
-            self.services.speak_async(self.viewer.sel_text, self.accent, False); return True
+            if self._reading_active:
+                self.stop_reading(quiet=True)
+            self.services.speak_async(self.viewer.sel_text, self.accent, False, mode="word", tts_cfg=self.state.get_tts_config()); return True
         if name == "escape":
             self.popover.popdown()
             if self.viewer.tool != "select":
@@ -1415,6 +1755,7 @@ class ReaderWindow(Adw.ApplicationWindow):
         return False
 
     def _on_close_request(self, *_):
+        self.stop_reading(quiet=True)
         self._save_state_now()
         self._flush_comments()
         self.services.stop_speech()

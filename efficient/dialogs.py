@@ -12,7 +12,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
-from core import VALID_EFFORTS
+from core import VALID_EFFORTS, VALID_TTS_ENGINES
 
 
 def _copy_clipboard(widget: Gtk.Widget, text: str):
@@ -84,17 +84,17 @@ class PronouncePopover(Gtk.Popover):
         self.btn_uk = Gtk.Button(label="UK")
         self.btn_uk.add_css_class("accent-pill")
         self.btn_uk.set_tooltip_text("British pronunciation (UK)")
-        self.btn_uk.connect("clicked", lambda *_: self.services.speak_async(self.text, "en-GB", False))
+        self.btn_uk.connect("clicked", lambda *_: self.services.speak_async(self.text, "en-GB", False, mode="word", tts_cfg=self.state.get_tts_config()))
 
         self.btn_us = Gtk.Button(label="US")
         self.btn_us.add_css_class("accent-pill")
         self.btn_us.set_tooltip_text("American pronunciation (US)")
-        self.btn_us.connect("clicked", lambda *_: self.services.speak_async(self.text, "en-US", False))
+        self.btn_us.connect("clicked", lambda *_: self.services.speak_async(self.text, "en-US", False, mode="word", tts_cfg=self.state.get_tts_config()))
 
         self.btn_slow = Gtk.Button(label="0.75×")
         self.btn_slow.add_css_class("flat-pill")
         self.btn_slow.set_tooltip_text("Slow pronunciation")
-        self.btn_slow.connect("clicked", lambda *_: self.services.speak_async(self.text, self.get_accent(), True))
+        self.btn_slow.connect("clicked", lambda *_: self.services.speak_async(self.text, self.get_accent(), True, mode="word", tts_cfg=self.state.get_tts_config()))
 
         btn_copy = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
         btn_copy.add_css_class("flat-pill")
@@ -171,7 +171,7 @@ class PronouncePopover(Gtk.Popover):
     def _on_ai_listen(self, *_):
         txt = " ".join(x for x in (self.ai_en_text, self.ai_note_text) if x)
         if txt:
-            self.services.speak_async(txt, self.get_accent(), False)
+            self.services.speak_async(txt, self.get_accent(), False, mode="page", tts_cfg=self.state.get_tts_config())
 
     def _on_ai_copy(self, *_):
         txt = "\n".join(x for x in (self.ai_en_text, self.ai_note_text, self.ai_fa_text) if x)
@@ -208,7 +208,7 @@ class PronouncePopover(Gtk.Popover):
         self.popup()
 
         if auto_speak:
-            self.services.speak_async(clean, self.get_accent(), False)
+            self.services.speak_async(clean, self.get_accent(), False, mode="word", tts_cfg=self.state.get_tts_config())
 
         stripped = re.sub(r'[.,;:!?()\[\]"]', "", clean)
         if re.match(r"^[a-zA-Z][a-zA-Z'-]{0,40}$", stripped):
@@ -571,7 +571,7 @@ class CommentWindow(Adw.Window):
             uh.append(ul)
             b_listen = Gtk.Button(label="Listen")
             b_listen.add_css_class("mini-pill")
-            b_listen.connect("clicked", lambda *_: self.services.speak_async(self._upgraded_text, self.get_accent(), False))
+            b_listen.connect("clicked", lambda *_: self.services.speak_async(self._upgraded_text, self.get_accent(), False, mode="page", tts_cfg=self.state.get_tts_config()))
             b_copy = Gtk.Button.new_from_icon_name("edit-copy-symbolic")
             b_copy.add_css_class("mini-pill")
             b_copy.connect("clicked", lambda *_: (_copy_clipboard(self, self._upgraded_text), self.on_toast("Upgraded version copied")))
@@ -584,26 +584,102 @@ class CommentWindow(Adw.Window):
 
 
 class AISettingsDialog(Adw.Window):
-    """Modal dialog for configuring any OpenAI-compatible AI provider."""
+    """Modal dialog for configuring Voice (TTS) engines and any OpenAI-compatible AI provider."""
 
-    def __init__(self, parent: Gtk.Window, state, on_toast):
+    _WORD_ENGINE_OPTS = [
+        ("auto", "Auto (Google → Edge → Piper → Offline)"),
+        ("google", "Google TTS (online)"),
+        ("edge", "Edge Neural TTS (online)"),
+        ("piper", "Piper Neural TTS (offline)"),
+        ("espeak", "espeak-ng (offline)"),
+    ]
+    _PAGE_ENGINE_OPTS = [
+        ("auto", "Auto (Edge → Piper → Google → Offline)"),
+        ("edge", "Edge Neural TTS (online)"),
+        ("piper", "Piper Neural TTS (offline)"),
+        ("google", "Google TTS (online)"),
+        ("espeak", "espeak-ng (offline)"),
+    ]
+
+    def __init__(self, parent: Gtk.Window, state, services, on_toast):
         super().__init__(transient_for=parent, modal=True)
         self.state = state
+        self.services = services
         self.on_toast = on_toast
-        self.set_default_size(440, -1)
-        self.set_resizable(False)
+        self.set_default_size(460, 620)
+        self.set_resizable(True)
 
         cfg = state.get_ai_config()
+        tts_cfg = state.get_tts_config()
+        status = services.detect_engines(tts_cfg)
+
         tv = Adw.ToolbarView()
         hb = Adw.HeaderBar()
-        hb.set_title_widget(Adw.WindowTitle(title="AI Settings", subtitle="Any OpenAI-compatible API"))
+        hb.set_title_widget(Adw.WindowTitle(title="Settings", subtitle="Voice (TTS) & AI"))
         tv.add_top_bar(hb)
 
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         body.set_margin_top(14)
         body.set_margin_bottom(14)
         body.set_margin_start(16)
         body.set_margin_end(16)
+
+        # ---- Voice / Read Aloud (TTS) ----
+        body.append(_make_label("VOICE / READ ALOUD (TTS)", ["ai-badge"]))
+
+        body.append(_make_label("Word pronunciation engine", ["field-lbl"]))
+        word_keys = [k for k, _ in self._WORD_ENGINE_OPTS]
+        self.dd_word_eng = Gtk.DropDown.new_from_strings([lbl for _, lbl in self._WORD_ENGINE_OPTS])
+        self.dd_word_eng.set_selected(word_keys.index(tts_cfg["wordEngine"]) if tts_cfg["wordEngine"] in word_keys else 0)
+        body.append(self.dd_word_eng)
+
+        body.append(_make_label("Page / Book reading engine", ["field-lbl"]))
+        page_keys = [k for k, _ in self._PAGE_ENGINE_OPTS]
+        self.dd_page_eng = Gtk.DropDown.new_from_strings([lbl for _, lbl in self._PAGE_ENGINE_OPTS])
+        self.dd_page_eng.set_selected(page_keys.index(tts_cfg["pageEngine"]) if tts_cfg["pageEngine"] in page_keys else 0)
+        body.append(self.dd_page_eng)
+
+        pause_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        pause_lbl = _make_label("Pause between pages (sec)", ["field-lbl"], wrap=False)
+        pause_lbl.set_hexpand(True)
+        pause_row.append(pause_lbl)
+        self.spin_pause = Gtk.SpinButton.new_with_range(0.0, 10.0, 0.5)
+        self.spin_pause.set_digits(1)
+        self.spin_pause.set_value(tts_cfg["pagePause"])
+        pause_row.append(self.spin_pause)
+        body.append(pause_row)
+
+        body.append(_make_label("Piper model (.onnx path, optional)", ["field-lbl"]))
+        self.ent_piper = Gtk.Entry(text=tts_cfg["piperModel"])
+        self.ent_piper.set_placeholder_text("Auto-detects ~/.local/share/piper/*.onnx")
+        body.append(self.ent_piper)
+
+        def _mark(ok: bool) -> str:
+            return "✓" if ok else "✗"
+
+        status_txt = (
+            f"Google {_mark(status['google'])}  ·  "
+            f"edge-tts {_mark(status['edge'])}  ·  "
+            f"Piper {_mark(status['piper'])}  ·  "
+            f"espeak-ng {_mark(status['espeak'])}"
+        )
+        body.append(_make_label(status_txt, ["field-lbl"]))
+        body.append(_make_label(
+            "Optional: pipx install edge-tts  |  piper binary + .onnx model in ~/.local/share/piper/",
+            ["dim-label"],
+        ))
+
+        sep = Gtk.Separator()
+        sep.set_margin_top(6)
+        sep.set_margin_bottom(4)
+        body.append(sep)
+
+        # ---- AI Settings ----
+        body.append(_make_label("AI TUTOR (OPENAI-COMPATIBLE)", ["ai-badge"]))
 
         body.append(_make_label("API Key", ["field-lbl"]))
         krow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -637,9 +713,15 @@ class AISettingsDialog(Adw.Window):
 
         body.append(_make_label("AI is only called when you click Explain or Check & Improve.", ["dim-label"]))
 
+        scroll.set_child(body)
+        tv.set_content(scroll)
+
         foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         foot.set_halign(Gtk.Align.END)
-        foot.set_margin_top(6)
+        foot.set_margin_top(8)
+        foot.set_margin_bottom(10)
+        foot.set_margin_start(16)
+        foot.set_margin_end(16)
         b_cancel = Gtk.Button(label="Cancel")
         b_cancel.connect("clicked", lambda *_: self.close())
         b_save = Gtk.Button(label="Save")
@@ -647,9 +729,8 @@ class AISettingsDialog(Adw.Window):
         b_save.connect("clicked", self._on_save)
         foot.append(b_cancel)
         foot.append(b_save)
-        body.append(foot)
+        tv.add_bottom_bar(foot)
 
-        tv.set_content(body)
         self.set_content(tv)
 
     def _on_clear(self, *_):
@@ -658,11 +739,19 @@ class AISettingsDialog(Adw.Window):
         self.close()
 
     def _on_save(self, *_):
+        word_keys = [k for k, _ in self._WORD_ENGINE_OPTS]
+        page_keys = [k for k, _ in self._PAGE_ENGINE_OPTS]
+        self.state.update_tts_config(
+            word_engine=word_keys[self.dd_word_eng.get_selected()],
+            page_engine=page_keys[self.dd_page_eng.get_selected()],
+            piper_model=self.ent_piper.get_text(),
+            page_pause=self.spin_pause.get_value(),
+        )
         self.state.update_ai_config(
             base_url=self.ent_url.get_text(),
             model=self.ent_model.get_text(),
             effort=VALID_EFFORTS[self.dd_effort.get_selected()],
             api_key=self.ent_key.get_text() or None,
         )
-        self.on_toast("AI settings saved")
+        self.on_toast("Settings saved")
         self.close()

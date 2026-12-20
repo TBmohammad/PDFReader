@@ -214,6 +214,10 @@ class PDFViewer:
         self.sel_region = None
         self.sel_text = ""
 
+        # Read Aloud highlight state (in PDF points)
+        self.read_active: tuple[int, list[tuple[float, float, float, float]]] | None = None
+        self.read_done_by_page: dict[int, list[tuple[float, float, float, float]]] = {}
+
         # Comments
         self.comments: list[dict] = []
 
@@ -330,6 +334,7 @@ class PDFViewer:
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.clear_selection()
+        self.clear_read_highlights()
         self.on_undo_change(False, False)
 
         self.doc = doc
@@ -475,6 +480,30 @@ class PDFViewer:
             else:
                 ctx.set_source_rgb(*(0.09, 0.10, 0.12) if self.page_filter == "dark" else (0.96, 0.96, 0.97))
                 ctx.paint()
+
+            # Read Aloud highlights (done = soft green, active = bright amber + underline)
+            done_rects = self.read_done_by_page.get(page_num)
+            if done_rects:
+                ctx.save()
+                ctx.set_source_rgba(0.13, 0.77, 0.37, 0.22)
+                for x1, y1, x2, y2 in done_rects:
+                    ctx.rectangle(x1 * self.scale, y1 * self.scale, (x2 - x1) * self.scale, (y2 - y1) * self.scale)
+                ctx.fill()
+                ctx.restore()
+
+            if self.read_active and self.read_active[0] == page_num:
+                act_rects = self.read_active[1]
+                if act_rects:
+                    ctx.save()
+                    ctx.set_source_rgba(0.98, 0.80, 0.08, 0.38)
+                    for x1, y1, x2, y2 in act_rects:
+                        ctx.rectangle(x1 * self.scale, y1 * self.scale, (x2 - x1) * self.scale, (y2 - y1) * self.scale)
+                    ctx.fill()
+                    ctx.set_source_rgba(0.96, 0.62, 0.04, 0.90)
+                    for x1, y1, x2, y2 in act_rects:
+                        ctx.rectangle(x1 * self.scale, y2 * self.scale - 2.0, (x2 - x1) * self.scale, 2.0)
+                    ctx.fill()
+                    ctx.restore()
 
             # Selection highlight
             if self.sel_page == page_num and self.sel_region is not None:
@@ -662,6 +691,33 @@ class PDFViewer:
         self.sel_page = None
         self.sel_region = None
         self.sel_text = ""
+        self.canvas.queue_draw()
+
+    def set_read_highlight(
+        self,
+        page_num: int,
+        active_rects: list[tuple[float, float, float, float]],
+        done_rects: list[tuple[float, float, float, float]] | None = None,
+    ):
+        self.read_active = (page_num, active_rects) if active_rects else None
+        if done_rects is not None:
+            self.read_done_by_page[page_num] = list(done_rects)
+        self.canvas.queue_draw()
+
+        if active_rects and self.page_tops and 1 <= page_num <= len(self.page_tops):
+            idx = page_num - 1
+            page_top = self.page_tops[idx]
+            y1 = page_top + min(r[1] for r in active_rects) * self.scale
+            y2 = page_top + max(r[3] for r in active_rects) * self.scale
+            cur = self.vadj.get_value()
+            vh = self.vadj.get_page_size()
+            if vh > 100 and (y1 < cur + 28 or y2 > cur + vh - 28):
+                target = max(0.0, min(max(0.0, self.vadj.get_upper() - vh), y1 - vh * 0.35))
+                self.vadj.set_value(target)
+
+    def clear_read_highlights(self):
+        self.read_active = None
+        self.read_done_by_page.clear()
         self.canvas.queue_draw()
 
     def push_undo(self, act: dict):
