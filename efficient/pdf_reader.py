@@ -1518,7 +1518,7 @@ class ReaderWindow(Adw.ApplicationWindow):
                     r = char_rects[i]
                     if r.x2 <= r.x1 or r.y2 <= r.y1:
                         continue
-                    if cur is not None and abs(r.y1 - cur[1]) <= 4.0 and r.x1 >= cur[0] - 4.0:
+                    if cur is not None and abs(r.y1 - cur[1]) <= 4.0 and r.x1 >= cur[0] - 4.0 and (r.x1 - cur[2]) <= 24.0:
                         cur = (min(cur[0], r.x1), min(cur[1], r.y1), max(cur[2], r.x2), max(cur[3], r.y2))
                     else:
                         if cur is not None:

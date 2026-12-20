@@ -80,6 +80,8 @@ let readAllPages = false;
 let readingPage = 1;
 let readPendingNext = false;
 let readPendingSeg = null;
+let readActiveHl = null; // { pageNum, rects: [{x, y, w, h}] }
+const readDoneByPage = new Map(); // pageNum -> [{x, y, w, h}]
 let activeReadSeq = 0;
 let readPollTimer = null;
 let readNextTimer = null;
@@ -528,6 +530,9 @@ async function renderPage(pageNum) {
     await renderTask.promise;
     if (pageStates.get(pageNum) !== stateObj) return;
 
+    const ttsLayerDiv = document.createElement('div');
+    ttsLayerDiv.className = 'tts-highlight-layer';
+
     const textLayerDiv = document.createElement('div');
     textLayerDiv.className = 'textLayer';
     textLayerDiv.style.setProperty('--scale-factor', String(scale));
@@ -548,17 +553,19 @@ async function renderPage(pageNum) {
     }
 
     // Swap finished canvas into DOM atomically (zero flicker)
-    wrapper.replaceChildren(pdfCanvas, textLayerDiv, drawCanvas, commentsLayer);
+    wrapper.replaceChildren(pdfCanvas, ttsLayerDiv, textLayerDiv, drawCanvas, commentsLayer);
     stateObj.pdfCanvas = pdfCanvas;
+    stateObj.ttsLayer = ttsLayerDiv;
     stateObj.textLayer = textLayerDiv;
     stateObj.drawCanvas = drawCanvas;
     stateObj.commentsLayer = commentsLayer;
     stateObj.renderedScale = scale;
     stateObj.renderTask = null;
 
-    // Draw existing in-memory strokes & comment pins for this page
+    // Draw existing in-memory strokes, comment pins & live Read Aloud highlights
     redrawPageStrokes(pageNum);
     renderPageComments(pageNum);
+    renderPageReadHighlights(pageNum);
 
     // Build TextLayer slightly deferred so visible page paint isn't blocked
     const textContent = await page.getTextContent();
@@ -1555,10 +1562,39 @@ function updateReadButton() {
   }
 }
 
+function renderPageReadHighlights(pageNum) {
+  const st = pageStates.get(pageNum);
+  const layer = st?.ttsLayer;
+  if (!layer) return;
+  const frag = document.createDocumentFragment();
+  const doneRects = readDoneByPage.get(pageNum) || [];
+  for (const r of doneRects) {
+    const d = document.createElement('div');
+    d.className = 'tts-hl-read';
+    d.style.left = `${(r.x * 100).toFixed(3)}%`;
+    d.style.top = `${(r.y * 100).toFixed(3)}%`;
+    d.style.width = `${(r.w * 100).toFixed(3)}%`;
+    d.style.height = `${(r.h * 100).toFixed(3)}%`;
+    frag.appendChild(d);
+  }
+  if (readActiveHl && readActiveHl.pageNum === pageNum) {
+    for (const r of readActiveHl.rects) {
+      const d = document.createElement('div');
+      d.className = 'tts-hl-active';
+      d.style.left = `${(r.x * 100).toFixed(3)}%`;
+      d.style.top = `${(r.y * 100).toFixed(3)}%`;
+      d.style.width = `${(r.w * 100).toFixed(3)}%`;
+      d.style.height = `${(r.h * 100).toFixed(3)}%`;
+      frag.appendChild(d);
+    }
+  }
+  layer.replaceChildren(frag);
+}
+
 function clearReadHighlights() {
-  document.querySelectorAll('.textLayer span.tts-active, .textLayer span.tts-read').forEach((sp) => {
-    sp.classList.remove('tts-active', 'tts-read');
-  });
+  readActiveHl = null;
+  readDoneByPage.clear();
+  document.querySelectorAll('.tts-highlight-layer').forEach((layer) => layer.replaceChildren());
 }
 
 function stopReading(quiet = false) {
@@ -1673,72 +1709,185 @@ function splitTextToSentences(text) {
   return out;
 }
 
+function splitRangeSpans(fullText) {
+  const spans = [];
+  let start = 0;
+  const re = /[.!?]["')\]]*(?:\s+|$)/g;
+  let m;
+  while ((m = re.exec(fullText)) !== null) {
+    const end = m.index + m[0].length;
+    if (end - start >= 25 || end === fullText.length) {
+      spans.push([start, end]);
+      start = end;
+    }
+  }
+  if (start < fullText.length) spans.push([start, fullText.length]);
+
+  const finalSpans = [];
+  for (let [s, e] of spans) {
+    while (e - s > 240) {
+      const win = fullText.slice(s, s + 220);
+      let cut = Math.max(win.lastIndexOf('; '), win.lastIndexOf(', '), win.lastIndexOf(' '));
+      cut = cut < 40 ? 220 : cut + 1;
+      finalSpans.push([s, s + cut]);
+      s += cut;
+    }
+    if (e > s) finalSpans.push([s, e]);
+  }
+  return finalSpans;
+}
+
+function findNodePos(nodes, offset, preferEnd) {
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (offset >= n.start && offset <= n.end) {
+      // Skip synthetic separator positions if looking for a node start/end
+      return { node: n.node, off: Math.max(0, Math.min(n.len, offset - n.start)) };
+    }
+    if (offset < n.start) {
+      if (preferEnd && i > 0) {
+        const prev = nodes[i - 1];
+        return { node: prev.node, off: prev.len };
+      }
+      return { node: n.node, off: 0 };
+    }
+  }
+  const last = nodes[nodes.length - 1];
+  return { node: last.node, off: last.len };
+}
+
+function normalizeAndMergeRects(rawRects, wrapperRect) {
+  const pw = wrapperRect.width || 1;
+  const ph = wrapperRect.height || 1;
+  const items = [];
+  for (const r of rawRects) {
+    if (r.width < 1.0 || r.height < 1.0) continue;
+    const x = (r.left - wrapperRect.left) / pw;
+    const y = (r.top - wrapperRect.top) / ph;
+    const w = r.width / pw;
+    const h = r.height / ph;
+    if (x + w < 0 || x > 1 || y + h < 0 || y > 1) continue;
+    items.push({ x: Math.max(0, x), y: Math.max(0, y), w: Math.min(1 - Math.max(0, x), w), h: Math.min(1 - Math.max(0, y), h) });
+  }
+  if (!items.length) return [];
+
+  const merged = [];
+  let cur = null;
+  for (const r of items) {
+    if (
+      cur &&
+      Math.abs(r.y - cur.y) <= 0.008 &&
+      r.x >= cur.x - 0.005 &&
+      r.x - (cur.x + cur.w) <= 0.035
+    ) {
+      const nx = Math.min(cur.x, r.x);
+      const ny = Math.min(cur.y, r.y);
+      const nx2 = Math.max(cur.x + cur.w, r.x + r.w);
+      const ny2 = Math.max(cur.y + cur.h, r.y + r.h);
+      cur = { x: nx, y: ny, w: nx2 - nx, h: ny2 - ny };
+    } else {
+      if (cur) merged.push(cur);
+      cur = { ...r };
+    }
+  }
+  if (cur) merged.push(cur);
+  return merged;
+}
+
 async function buildPageReadSegments(pageNum) {
   if (!pdfDoc || pageNum < 1 || pageNum > numPages) return [];
   await renderPage(pageNum);
-  let spans = [];
-  for (let attempt = 0; attempt < 6; attempt++) {
+  let textLayer = null;
+  let nodes = [];
+  for (let attempt = 0; attempt < 8; attempt++) {
     const st = pageStates.get(pageNum);
-    if (st?.textLayer) {
-      spans = Array.from(st.textLayer.querySelectorAll('span')).filter(
-        (sp) => (sp.textContent || '').trim().length > 0
-      );
-      if (spans.length > 0) break;
+    textLayer = st?.textLayer || null;
+    if (textLayer) {
+      nodes = [];
+      const walker = document.createTreeWalker(textLayer, NodeFilter.SHOW_TEXT);
+      let curNode;
+      while ((curNode = walker.nextNode())) {
+        if ((curNode.nodeValue || '').trim().length > 0) {
+          nodes.push(curNode);
+        }
+      }
+      if (nodes.length > 0) break;
     }
     await new Promise((r) => setTimeout(r, 100));
   }
 
-  if (spans.length === 0) {
+  if (!nodes.length || !textLayer) {
     const fallback = await extractPageText(pageNum);
-    return splitTextToSentences(fallback).map((text) => ({ text, spans: [] }));
+    return splitTextToSentences(fallback).map((text) => ({ text, rects: [] }));
   }
 
-  const segments = [];
-  let curText = '';
-  let curSpans = [];
-  const flush = () => {
-    const cleaned = curText.replace(/-\s+/g, '').replace(/\s+/g, ' ').trim();
-    if (cleaned) segments.push({ text: cleaned, spans: curSpans });
-    curText = '';
-    curSpans = [];
-  };
-
-  for (const sp of spans) {
-    const t = (sp.textContent || '').replace(/\s+/g, ' ').trim();
-    if (!t) continue;
-    curText = curText ? `${curText} ${t}` : t;
-    curSpans.push(sp);
-    const endsSentence = /[.!?]["')\]]*$/.test(t);
-    const naturalBreak = curText.length >= 200 && /[,;:\u2014-]$/.test(t);
-    if ((endsSentence && curText.length >= 25) || naturalBreak || curText.length >= 260) {
-      flush();
+  let fullText = '';
+  const nodeTable = [];
+  for (const node of nodes) {
+    const val = node.nodeValue || '';
+    if (fullText.length > 0 && !/\s$/.test(fullText) && !/^\s/.test(val)) {
+      fullText += ' ';
     }
+    const start = fullText.length;
+    fullText += val;
+    nodeTable.push({ node, start, end: start + val.length, len: val.length });
   }
-  flush();
+
+  const wrapper = pageWrappers[pageNum - 1];
+  const wrapperRect = wrapper ? wrapper.getBoundingClientRect() : null;
+  const charSpans = splitRangeSpans(fullText);
+  const segments = [];
+
+  for (const [s, e] of charSpans) {
+    const cleaned = fullText.slice(s, e).replace(/-\s*\n\s*/g, '').replace(/-\s+/g, '').replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+
+    // Trim leading/trailing whitespace so Range bounds sit tightly on visible text
+    let ts = s;
+    let te = e;
+    while (ts < te && /\s/.test(fullText[ts])) ts++;
+    while (te > ts && /\s/.test(fullText[te - 1])) te--;
+
+    let rects = [];
+    if (wrapperRect && te > ts) {
+      try {
+        const sp = findNodePos(nodeTable, ts, false);
+        const ep = findNodePos(nodeTable, te, true);
+        const range = document.createRange();
+        range.setStart(sp.node, sp.off);
+        range.setEnd(ep.node, ep.off);
+        rects = normalizeAndMergeRects(range.getClientRects(), wrapperRect);
+      } catch (_) {
+        rects = [];
+      }
+    }
+    segments.push({ text: cleaned, rects });
+  }
   return segments;
 }
 
-function applySegmentHighlights(segments, activeIdx) {
-  document.querySelectorAll('.textLayer span.tts-active').forEach((sp) => sp.classList.remove('tts-active'));
-  for (let i = 0; i < segments.length; i++) {
-    for (const sp of segments[i].spans) {
-      if (i < activeIdx) {
-        sp.classList.remove('tts-active');
-        sp.classList.add('tts-read');
-      } else if (i === activeIdx) {
-        sp.classList.remove('tts-read');
-        sp.classList.add('tts-active');
-      } else {
-        sp.classList.remove('tts-active', 'tts-read');
-      }
-    }
+function applySegmentHighlights(pageNum, segments, activeIdx) {
+  const doneRects = [];
+  for (let i = 0; i < activeIdx; i++) {
+    if (segments[i]?.rects?.length) doneRects.push(...segments[i].rects);
   }
-  const firstActive = segments[activeIdx]?.spans?.[0];
-  if (firstActive) {
-    const vr = elViewer.getBoundingClientRect();
-    const sr = firstActive.getBoundingClientRect();
-    if (sr.top < vr.top + 36 || sr.bottom > vr.bottom - 36) {
-      firstActive.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  const activeRects = segments[activeIdx]?.rects || [];
+  readDoneByPage.set(pageNum, doneRects);
+  readActiveHl = activeRects.length ? { pageNum, rects: activeRects } : null;
+  renderPageReadHighlights(pageNum);
+
+  if (activeRects.length) {
+    const wrapper = pageWrappers[pageNum - 1];
+    if (wrapper) {
+      const minY = Math.min(...activeRects.map((r) => r.y));
+      const maxY = Math.max(...activeRects.map((r) => r.y + r.h));
+      const topAbs = wrapper.offsetTop + minY * wrapper.offsetHeight;
+      const botAbs = wrapper.offsetTop + maxY * wrapper.offsetHeight;
+      const vTop = elViewer.scrollTop;
+      const vH = elViewer.clientHeight;
+      if (vH > 100 && (topAbs < vTop + 36 || botAbs > vTop + vH - 36)) {
+        elViewer.scrollTo({ top: Math.max(0, topAbs - vH * 0.35), behavior: 'smooth' });
+      }
     }
   }
 }
@@ -1790,7 +1939,7 @@ async function readSegment(sid, pageNum, segments, idx) {
   const seg = segments[idx];
   if (!seg) return;
 
-  applySegmentHighlights(segments, idx);
+  applySegmentHighlights(pageNum, segments, idx);
 
   try {
     const res = await fetch('/api/tts', {
@@ -1830,10 +1979,12 @@ async function readSegment(sid, pageNum, segments, idx) {
         if (!st.playing && !st.paused && st.doneSeq === activeReadSeq) {
           clearInterval(readPollTimer);
           readPollTimer = null;
-          for (const sp of seg.spans) {
-            sp.classList.remove('tts-active');
-            sp.classList.add('tts-read');
+          if (seg.rects?.length) {
+            const prev = readDoneByPage.get(pageNum) || [];
+            readDoneByPage.set(pageNum, prev.concat(seg.rects));
           }
+          readActiveHl = null;
+          renderPageReadHighlights(pageNum);
           if (idx + 1 < segments.length) {
             if (readingPaused) {
               readPendingSeg = { sid, pageNum, segments, idx: idx + 1 };
