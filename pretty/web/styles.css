@@ -815,6 +815,77 @@ kbd {
   outline: none;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
 }
+.texts-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+.text-note-box {
+  position: absolute;
+  pointer-events: auto;
+  cursor: move;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.72);
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  max-width: 72%;
+  border: 1px solid transparent;
+  user-select: none;
+}
+.text-note-box:hover {
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+.text-editor-pop {
+  position: absolute;
+  z-index: 25;
+  min-width: 240px;
+  max-width: 340px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: auto;
+}
+.text-editor-pop textarea {
+  width: 100%;
+  min-height: 58px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  resize: vertical;
+  outline: none;
+}
+.text-editor-pop textarea:focus {
+  border-color: var(--accent);
+}
+.text-editor-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.text-editor-size {
+  width: 58px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
 
 /* Comment pins overlay */
 .comments-layer {

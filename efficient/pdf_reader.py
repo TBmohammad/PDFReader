@@ -1106,8 +1106,15 @@ class ReaderWindow(Adw.ApplicationWindow):
         self.lbl_pages.set_text(f"/ {doc.get_n_pages()}")
         self.ent_page.set_text(str(max(1, min(doc.get_n_pages(), int(saved.get("page", 1))))))
 
-        # Load persisted comments
+        # Load persisted comments & text notes
+        self.viewer.on_texts_change = lambda items: self.state.save_texts(self.current_file, items) if self.current_file else None
+        self.viewer.get_text_defaults = lambda: (
+            self.state.get_prefs().get("textColor", "#ef4444"),
+            int(self.state.get_prefs().get("textSize", 16)),
+        )
+        self.viewer.set_text_defaults = lambda c, s: self.state.update_prefs(textColor=c, textSize=s)
         self.viewer.set_comments(self.state.load_comments(abs_p))
+        self.viewer.set_text_notes(self.state.load_texts(abs_p))
 
         # Reset lazy thumbs
         self._thumbs_built = False

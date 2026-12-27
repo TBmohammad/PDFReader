@@ -156,8 +156,11 @@ def draw_stroke(ctx: cairo.Context, stroke: dict, w: float, h: float, scale: flo
         if not text:
             return
         r, g, b = hex_to_rgb(stroke["color"])
-        sw = stroke.get("width", 4)
-        base_px = 12.0 if sw <= 2 else (20.0 if sw >= 7 else 15.0)
+        if "size" in stroke:
+            base_px = float(stroke["size"])
+        else:
+            sw = stroke.get("width", 4)
+            base_px = 12.0 if sw <= 2 else (20.0 if sw >= 7 else 15.0)
         font_px = max(10.0, base_px * scale)
         x = stroke["x"] * w
         y = stroke["y"] * h

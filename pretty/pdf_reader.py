@@ -238,6 +238,13 @@ class StateStore:
                     self.data["prefs"]["popoverFontSize"] = max(11, min(26, int(round(float(prefs["popoverFontSize"])))))
                 except Exception:
                     pass
+            if "textSize" in prefs:
+                try:
+                    self.data["prefs"]["textSize"] = max(10, min(40, int(round(float(prefs["textSize"])))))
+                except Exception:
+                    pass
+            if "textColor" in prefs and isinstance(prefs["textColor"], str) and re.fullmatch(r"#[0-9a-fA-F]{6}", prefs["textColor"].strip()):
+                self.data["prefs"]["textColor"] = prefs["textColor"].strip().lower()
             self._save_unlocked()
 
     def get_ai_config(self) -> dict:
@@ -1208,6 +1215,18 @@ def make_handler(app_ref, state: StateStore, registry: FileRegistry, tts: TTSEng
                         except Exception:
                             items = []
                 self._send_json({"ok": True, "comments": items})
+            elif p == "/api/texts":
+                path = qs.get("path", [""])[0]
+                items = []
+                tfile = CONFIG_DIR / "texts.json"
+                if path and tfile.is_file():
+                    with state.lock:
+                        try:
+                            all_t = json.loads(tfile.read_text(encoding="utf-8"))
+                            items = all_t.get(os.path.abspath(path), [])
+                        except Exception:
+                            items = []
+                self._send_json({"ok": True, "texts": items})
             else:
                 self._serve_static(p)
 
@@ -1271,6 +1290,23 @@ def make_handler(app_ref, state: StateStore, registry: FileRegistry, tts: TTSEng
                         tmp = cfile.with_suffix(".tmp")
                         tmp.write_text(json.dumps(all_c, ensure_ascii=False), encoding="utf-8")
                         os.replace(tmp, cfile)
+                self._send_json({"ok": True})
+            elif p == "/api/texts":
+                path = body.get("path", "")
+                texts = body.get("texts", [])
+                if path and os.path.isfile(path) and isinstance(texts, list):
+                    tfile = CONFIG_DIR / "texts.json"
+                    with state.lock:
+                        all_t = {}
+                        if tfile.is_file():
+                            try:
+                                all_t = json.loads(tfile.read_text(encoding="utf-8"))
+                            except Exception:
+                                all_t = {}
+                        all_t[os.path.abspath(path)] = texts[:500]
+                        tmp = tfile.with_suffix(".tmp")
+                        tmp.write_text(json.dumps(all_t, ensure_ascii=False), encoding="utf-8")
+                        os.replace(tmp, tfile)
                 self._send_json({"ok": True})
             elif p == "/api/recent/remove":
                 path = body.get("path", "")

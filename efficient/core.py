@@ -22,6 +22,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = Path.home() / ".config" / "pdfreader"
 STATE_FILE = CONFIG_DIR / "state.json"
 COMMENTS_FILE = CONFIG_DIR / "comments.json"
+TEXTS_FILE = CONFIG_DIR / "texts.json"
 TTS_CACHE_DIR = Path(tempfile.gettempdir()) / "pdfreader-tts"
 
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -63,6 +64,8 @@ class StateStore:
                 "pageFilter": "normal",
                 "autoSpeak": False,
                 "popoverFontSize": 13,
+                "textColor": "#ef4444",
+                "textSize": 16,
             },
             "ai": dict(AI_DEFAULTS),
             "tts": dict(TTS_DEFAULTS),
@@ -109,6 +112,13 @@ class StateStore:
                         self.data["prefs"][k] = max(11, min(26, int(round(float(v)))))
                     except Exception:
                         pass
+                elif k == "textSize":
+                    try:
+                        self.data["prefs"][k] = max(10, min(40, int(round(float(v)))))
+                    except Exception:
+                        pass
+                elif k == "textColor" and isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v.strip()):
+                    self.data["prefs"][k] = v.strip().lower()
             self._save_unlocked()
 
     def get_recents(self) -> list[dict]:
@@ -257,6 +267,33 @@ class StateStore:
             tmp = self.comments_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(all_c, ensure_ascii=False), encoding="utf-8")
             os.replace(tmp, self.comments_path)
+
+    def load_texts(self, path: str) -> list[dict]:
+        if not path or not TEXTS_FILE.is_file():
+            return []
+        abs_p = os.path.abspath(path)
+        with self.lock:
+            try:
+                all_t = json.loads(TEXTS_FILE.read_text(encoding="utf-8"))
+                return list(all_t.get(abs_p, []))
+            except Exception:
+                return []
+
+    def save_texts(self, path: str, items: list[dict]):
+        if not path or not os.path.isfile(path):
+            return
+        abs_p = os.path.abspath(path)
+        with self.lock:
+            all_t = {}
+            if TEXTS_FILE.is_file():
+                try:
+                    all_t = json.loads(TEXTS_FILE.read_text(encoding="utf-8"))
+                except Exception:
+                    all_t = {}
+            all_t[abs_p] = items[:500]
+            tmp = TEXTS_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(all_t, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, TEXTS_FILE)
 
 
 class Services:

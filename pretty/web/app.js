@@ -65,6 +65,8 @@ let activeDrawPage = null;
 let comments = []; // [{ id, page, x, y, task, text, targetBand, review, updatedAt }]
 let activeCommentId = null;
 let commentSaveTimer = null;
+let textNotes = []; // [{ id, page, x, y, text, color, size }]
+let textSaveTimer = null;
 
 // Popover state
 let selectedText = '';
@@ -378,6 +380,8 @@ async function openPdf(path, slot = SLOT) {
     comments = [];
     activeCommentId = null;
     loadComments(info.path);
+    textNotes = [];
+    loadTextNotes(info.path);
 
     // Update UI chrome
     elWelcome.classList.add('hidden');
@@ -552,6 +556,9 @@ async function renderPage(pageNum) {
     const commentsLayer = document.createElement('div');
     commentsLayer.className = 'comments-layer';
 
+    const textsLayer = document.createElement('div');
+    textsLayer.className = 'texts-layer';
+
     // Free previous canvases explicitly so WebKit releases GPU/RAM backing stores immediately
     for (const oldCanvas of wrapper.querySelectorAll('canvas')) {
       oldCanvas.width = 0;
@@ -559,17 +566,19 @@ async function renderPage(pageNum) {
     }
 
     // Swap finished canvas into DOM atomically (zero flicker)
-    wrapper.replaceChildren(pdfCanvas, ttsLayerDiv, textLayerDiv, drawCanvas, commentsLayer);
+    wrapper.replaceChildren(pdfCanvas, ttsLayerDiv, textLayerDiv, drawCanvas, textsLayer, commentsLayer);
     stateObj.pdfCanvas = pdfCanvas;
     stateObj.ttsLayer = ttsLayerDiv;
     stateObj.textLayer = textLayerDiv;
     stateObj.drawCanvas = drawCanvas;
+    stateObj.textsLayer = textsLayer;
     stateObj.commentsLayer = commentsLayer;
     stateObj.renderedScale = scale;
     stateObj.renderTask = null;
 
-    // Draw existing in-memory strokes, comment pins & live Read Aloud highlights
+    // Draw existing in-memory strokes, persistent text notes, comment pins & live Read Aloud highlights
     redrawPageStrokes(pageNum);
+    renderPageTexts(pageNum);
     renderPageComments(pageNum);
     renderPageReadHighlights(pageNum);
 
@@ -1017,54 +1026,227 @@ function distToSegmentSq(p, v, w) {
 }
 
 function openInlineTextInput(pageNum, nx, ny) {
-  const wrapper = pageWrappers[pageNum - 1];
-  if (!wrapper) return;
-  document.querySelectorAll('.page-text-input').forEach((el) => el.remove());
-
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'page-text-input';
-  input.placeholder = 'Type here… (Enter to place, Esc to cancel)';
-  input.dir = 'auto';
-  input.style.left = `${(Math.min(0.85, Math.max(0.02, nx)) * 100).toFixed(2)}%`;
-  input.style.top = `${(Math.min(0.92, Math.max(0.02, ny)) * 100).toFixed(2)}%`;
-  const fontPx = Math.max(12, Math.round((strokeSize === 2 ? 12 : strokeSize === 7 ? 20 : 15) * currentScale));
-  input.style.fontSize = `${fontPx}px`;
-  input.style.color = penColor;
-  wrapper.appendChild(input);
-  setTimeout(() => input.focus(), 0);
-
-  let committed = false;
-  const commit = (save) => {
-    if (committed) return;
-    committed = true;
-    const val = input.value.trim();
-    input.remove();
-    if (!save || !val) return;
-    const stroke = {
-      tool: 'text',
-      text: val,
-      x: Math.min(0.95, Math.max(0.02, nx)),
-      y: Math.min(0.96, Math.max(0.03, ny)),
-      color: penColor,
-      width: strokeSize,
-      points: [{ x: nx, y: ny }],
-      complete: true,
-    };
-    const arr = strokesByPage.get(pageNum) || [];
-    arr.push(stroke);
-    strokesByPage.set(pageNum, arr);
-    undoStack.push({ type: 'add', pageNum, stroke });
-    redoStack = [];
-    updateUndoRedoButtons();
-    redrawPageStrokes(pageNum);
-  };
-  input.addEventListener('keydown', (ev) => {
-    ev.stopPropagation();
-    if (ev.key === 'Enter') { ev.preventDefault(); commit(true); }
-    else if (ev.key === 'Escape') { ev.preventDefault(); commit(false); }
+  openTextNoteEditor({
+    id: null,
+    page: pageNum,
+    x: Math.min(0.9, Math.max(0.02, nx)),
+    y: Math.min(0.92, Math.max(0.02, ny)),
+    text: '',
+    color: prefs.textColor || penColor || '#ef4444',
+    size: Number(prefs.textSize || 16),
   });
-  input.addEventListener('blur', () => commit(true));
+}
+
+function saveTextDefaults(color, size) {
+  const cleanSize = Math.max(10, Math.min(40, Math.round(Number(size) || 16)));
+  prefs.textColor = color;
+  prefs.textSize = cleanSize;
+  fetch('/api/prefs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ textColor: color, textSize: cleanSize }),
+  }).catch(() => {});
+}
+
+async function loadTextNotes(path) {
+  try {
+    const res = await fetch(`/api/texts?path=${encodeURIComponent(path)}`);
+    const data = await res.json();
+    if (currentFile && currentFile.path === path && data.ok && Array.isArray(data.texts)) {
+      textNotes = data.texts;
+      for (const p of pageStates.keys()) renderPageTexts(p);
+    }
+  } catch (_) {}
+}
+
+function flushSaveTexts() {
+  if (!currentFile) return;
+  clearTimeout(textSaveTimer);
+  fetch('/api/texts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: currentFile.path, texts: textNotes }),
+  }).catch(() => {});
+}
+
+function scheduleSaveTexts() {
+  clearTimeout(textSaveTimer);
+  textSaveTimer = setTimeout(flushSaveTexts, 300);
+}
+
+function renderPageTexts(pageNum) {
+  const st = pageStates.get(pageNum);
+  if (!st || !st.textsLayer) return;
+  st.textsLayer.replaceChildren();
+  for (const note of textNotes.filter((n) => n.page === pageNum)) {
+    const el = document.createElement('div');
+    el.className = 'text-note-box';
+    el.dir = 'auto';
+    el.textContent = note.text;
+    el.style.left = `${(note.x * 100).toFixed(2)}%`;
+    el.style.top = `${(note.y * 100).toFixed(2)}%`;
+    el.style.color = note.color || '#ef4444';
+    el.style.fontSize = `${Math.max(9, Math.round((Number(note.size) || 16) * currentScale))}px`;
+    el.title = 'Click to edit · Drag to move';
+
+    let startX = 0, startY = 0, moved = false, origX = note.x, origY = note.y;
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      startX = e.clientX;
+      startY = e.clientY;
+      origX = note.x;
+      origY = note.y;
+      moved = false;
+      const wrapper = pageWrappers[pageNum - 1];
+      const wr = wrapper.getBoundingClientRect();
+      el.setPointerCapture(e.pointerId);
+      const onMove = (me) => {
+        const dx = me.clientX - startX;
+        const dy = me.clientY - startY;
+        if (Math.hypot(dx, dy) > 4) moved = true;
+        if (moved) {
+          note.x = Math.min(0.95, Math.max(0.01, origX + dx / wr.width));
+          note.y = Math.min(0.96, Math.max(0.01, origY + dy / wr.height));
+          el.style.left = `${(note.x * 100).toFixed(2)}%`;
+          el.style.top = `${(note.y * 100).toFixed(2)}%`;
+        }
+      };
+      const onUp = () => {
+        el.removeEventListener('pointermove', onMove);
+        el.removeEventListener('pointerup', onUp);
+        if (moved) {
+          scheduleSaveTexts();
+        } else if (activeTool === 'eraser') {
+          textNotes = textNotes.filter((t) => t.id !== note.id);
+          renderPageTexts(pageNum);
+          flushSaveTexts();
+        } else {
+          openTextNoteEditor(note);
+        }
+      };
+      el.addEventListener('pointermove', onMove);
+      el.addEventListener('pointerup', onUp);
+    });
+    st.textsLayer.appendChild(el);
+  }
+}
+
+function openTextNoteEditor(note) {
+  document.querySelectorAll('.text-editor-pop').forEach((el) => el.remove());
+  const wrapper = pageWrappers[note.page - 1];
+  if (!wrapper) return;
+
+  const pop = document.createElement('div');
+  pop.className = 'text-editor-pop';
+  pop.style.left = `${(Math.min(0.65, Math.max(0.02, note.x)) * 100).toFixed(2)}%`;
+  pop.style.top = `${(Math.min(0.82, Math.max(0.02, note.y)) * 100).toFixed(2)}%`;
+
+  const ta = document.createElement('textarea');
+  ta.dir = 'auto';
+  ta.value = note.text || '';
+  ta.placeholder = 'Type text… (Enter or Save)';
+  let curColor = note.color || prefs.textColor || '#ef4444';
+  let curSize = Math.max(10, Math.min(40, Math.round(Number(note.size || prefs.textSize || 16))));
+  ta.style.color = curColor;
+  ta.style.fontSize = `${curSize}px`;
+  pop.appendChild(ta);
+
+  const row1 = document.createElement('div');
+  row1.className = 'text-editor-row';
+  const swatchWrap = document.createElement('div');
+  swatchWrap.className = 'swatches';
+  for (const col of PEN_COLORS) {
+    const sw = document.createElement('button');
+    sw.type = 'button';
+    sw.className = 'swatch' + (col.toLowerCase() === curColor.toLowerCase() ? ' active' : '');
+    sw.style.background = col;
+    sw.addEventListener('click', () => {
+      curColor = col;
+      ta.style.color = col;
+      swatchWrap.querySelectorAll('.swatch').forEach((b) => b.classList.remove('active'));
+      sw.classList.add('active');
+      saveTextDefaults(curColor, curSize);
+    });
+    swatchWrap.appendChild(sw);
+  }
+  const sizeInput = document.createElement('input');
+  sizeInput.type = 'number';
+  sizeInput.min = '10';
+  sizeInput.max = '40';
+  sizeInput.value = String(curSize);
+  sizeInput.className = 'text-editor-size';
+  sizeInput.title = 'Text size (px)';
+  sizeInput.addEventListener('change', () => {
+    curSize = Math.max(10, Math.min(40, Math.round(Number(sizeInput.value) || 16)));
+    sizeInput.value = String(curSize);
+    ta.style.fontSize = `${curSize}px`;
+    saveTextDefaults(curColor, curSize);
+  });
+  row1.appendChild(swatchWrap);
+  row1.appendChild(sizeInput);
+  pop.appendChild(row1);
+
+  const row2 = document.createElement('div');
+  row2.className = 'text-editor-row';
+  const bDel = document.createElement('button');
+  bDel.type = 'button';
+  bDel.className = 'ghost-btn small-btn';
+  bDel.textContent = note.id ? 'Delete' : 'Cancel';
+  const bSave = document.createElement('button');
+  bSave.type = 'button';
+  bSave.className = 'primary-btn small-btn';
+  bSave.textContent = 'Save';
+  row2.appendChild(bDel);
+  row2.appendChild(bSave);
+  pop.appendChild(row2);
+
+  const save = () => {
+    const val = ta.value.trim();
+    saveTextDefaults(curColor, curSize);
+    if (!val) {
+      if (note.id) textNotes = textNotes.filter((t) => t.id !== note.id);
+    } else if (note.id) {
+      note.text = val;
+      note.color = curColor;
+      note.size = curSize;
+    } else {
+      textNotes.push({
+        id: 't-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        page: note.page,
+        x: note.x,
+        y: note.y,
+        text: val,
+        color: curColor,
+        size: curSize,
+      });
+    }
+    pop.remove();
+    renderPageTexts(note.page);
+    flushSaveTexts();
+  };
+
+  bSave.addEventListener('click', save);
+  bDel.addEventListener('click', () => {
+    if (note.id) {
+      textNotes = textNotes.filter((t) => t.id !== note.id);
+      renderPageTexts(note.page);
+      flushSaveTexts();
+    }
+    pop.remove();
+  });
+  pop.addEventListener('pointerdown', (e) => e.stopPropagation());
+  ta.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') pop.remove();
+    else if (e.key === 'Enter' && (e.ctrlKey || !e.shiftKey)) {
+      e.preventDefault();
+      save();
+    }
+  });
+
+  wrapper.appendChild(pop);
+  setTimeout(() => ta.focus(), 0);
 }
 
 function eraseAt(pageNum, pt) {

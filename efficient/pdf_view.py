@@ -218,8 +218,12 @@ class PDFViewer:
         self.read_active: tuple[int, list[tuple[float, float, float, float]]] | None = None
         self.read_done_by_page: dict[int, list[tuple[float, float, float, float]]] = {}
 
-        # Comments
+        # Comments & persistent text notes
         self.comments: list[dict] = []
+        self.text_notes: list[dict] = []
+        self.on_texts_change = None
+        self.get_text_defaults = lambda: ("#ef4444", 16)
+        self.set_text_defaults = lambda _c, _s: None
 
         # Single viewport-sized DrawingArea + virtual scrollbars
         self.vadj = Gtk.Adjustment(value=0, lower=0, upper=100, step_increment=48, page_increment=500, page_size=100)
@@ -521,6 +525,18 @@ class PDFViewer:
                 for s in strokes:
                     draw_stroke(ctx, s, pw, ph, self.scale)
 
+            # Persistent text notes
+            for tn in self.text_notes:
+                if tn.get("page") == page_num:
+                    draw_stroke(ctx, {
+                        "tool": "text",
+                        "text": tn.get("text", ""),
+                        "x": tn.get("x", 0.1),
+                        "y": tn.get("y", 0.1),
+                        "color": tn.get("color", "#ef4444"),
+                        "size": tn.get("size", 16),
+                    }, pw, ph, self.scale)
+
             # Comment pins
             for c in self.comments_for_page(page_num):
                 _draw_comment_pin(ctx, c["x"] * pw, c["y"] * ph, bool(c.get("review")))
@@ -599,7 +615,13 @@ class PDFViewer:
             return
         if self.tool == "text":
             self._drag_mode = None
-            self.prompt_text_at(page_num, max(0.02, min(0.95, lx / pw)), max(0.03, min(0.96, ly / ph)))
+            nx = max(0.02, min(0.95, lx / pw))
+            ny = max(0.03, min(0.96, ly / ph))
+            hit = self._find_text_note_at(page_num, nx, ny)
+            if hit is not None:
+                self.prompt_text_at(page_num, hit["x"], hit["y"], existing=hit)
+            else:
+                self.prompt_text_at(page_num, nx, ny)
             return
         if self.tool == "select":
             self._drag_mode = "select"
@@ -724,44 +746,103 @@ class PDFViewer:
         self.read_done_by_page.clear()
         self.canvas.queue_draw()
 
-    def prompt_text_at(self, page_num: int, nx: float, ny: float):
+    def set_text_notes(self, items: list[dict]):
+        self.text_notes = list(items or [])
+        self.canvas.queue_draw()
+
+    def _find_text_note_at(self, page_num: int, nx: float, ny: float) -> dict | None:
+        for tn in reversed(self.text_notes):
+            if tn.get("page") != page_num:
+                continue
+            dx = nx - float(tn.get("x", 0.0))
+            dy = ny - float(tn.get("y", 0.0))
+            span = max(0.14, len(str(tn.get("text", ""))) * 0.011)
+            if -0.02 <= dx <= span and -0.02 <= dy <= 0.05:
+                return tn
+        return None
+
+    def prompt_text_at(self, page_num: int, nx: float, ny: float, existing: dict | None = None):
         top = self.canvas.get_root()
-        dlg = Gtk.Window(title="Type on page", transient_for=top if isinstance(top, Gtk.Window) else None, modal=True)
-        dlg.set_default_size(340, 110)
+        def_color, def_size = self.get_text_defaults()
+        cur_color = [existing.get("color", def_color) if existing else def_color]
+
+        dlg = Gtk.Window(
+            title="Edit text on page" if existing else "Type on page",
+            transient_for=top if isinstance(top, Gtk.Window) else None,
+            modal=True,
+        )
+        dlg.set_default_size(380, 160)
         dlg.set_resizable(False)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_margin_top(14); box.set_margin_bottom(14)
         box.set_margin_start(16); box.set_margin_end(16)
-        ent = Gtk.Entry(placeholder_text="Type text to place on PDF…")
+        ent = Gtk.Entry(text=existing.get("text", "") if existing else "", placeholder_text="Type text to place on PDF…")
         box.append(ent)
+
+        opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for col in PEN_COLORS:
+            sb = Gtk.Button()
+            sb.set_size_request(24, 24)
+            sb.set_tooltip_text(col)
+            prov = Gtk.CssProvider()
+            prov.load_from_string(f"button {{ background: {col}; border-radius: 99px; min-width: 22px; min-height: 22px; padding: 0; }}")
+            sb.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            sb.connect("clicked", lambda _b, c=col: cur_color.__setitem__(0, c))
+            opts_row.append(sb)
+        lbl_sz = Gtk.Label(label="Size:")
+        lbl_sz.set_margin_start(8)
+        opts_row.append(lbl_sz)
+        spin_sz = Gtk.SpinButton.new_with_range(10, 40, 1)
+        spin_sz.set_value(float(existing.get("size", def_size) if existing else def_size))
+        opts_row.append(spin_sz)
+        box.append(opts_row)
+
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         row.set_halign(Gtk.Align.END)
-        b_cancel = Gtk.Button(label="Cancel")
-        b_ok = Gtk.Button(label="Place")
+        b_del = Gtk.Button(label="Delete" if existing else "Cancel")
+        b_ok = Gtk.Button(label="Save" if existing else "Place")
         b_ok.add_css_class("suggested-action")
-        row.append(b_cancel); row.append(b_ok)
+        row.append(b_del); row.append(b_ok)
         box.append(row)
         dlg.set_content(box) if hasattr(dlg, "set_content") else dlg.set_child(box)
 
         def submit(*_):
             txt = ent.get_text().strip()
+            sz = int(spin_sz.get_value())
+            col = cur_color[0]
+            self.set_text_defaults(col, sz)
             dlg.close()
             if not txt:
-                return
-            stroke = {
-                "tool": "text",
-                "text": txt,
-                "x": nx,
-                "y": ny,
-                "color": self.pen_color,
-                "width": self.stroke_size,
-                "points": [(nx, ny)],
-            }
-            self.strokes_by_page.setdefault(page_num, []).append(stroke)
-            self.push_undo({"type": "add", "page": page_num, "stroke": stroke})
+                if existing and existing in self.text_notes:
+                    self.text_notes.remove(existing)
+            elif existing is not None:
+                existing["text"] = txt
+                existing["color"] = col
+                existing["size"] = sz
+            else:
+                import time as _t
+                self.text_notes.append({
+                    "id": f"t-{int(_t.time() * 1000)}",
+                    "page": page_num,
+                    "x": nx,
+                    "y": ny,
+                    "text": txt,
+                    "color": col,
+                    "size": sz,
+                })
+            if self.on_texts_change:
+                self.on_texts_change(self.text_notes)
             self.canvas.queue_draw()
 
-        b_cancel.connect("clicked", lambda *_: dlg.close())
+        def on_del(*_):
+            dlg.close()
+            if existing and existing in self.text_notes:
+                self.text_notes.remove(existing)
+                if self.on_texts_change:
+                    self.on_texts_change(self.text_notes)
+                self.canvas.queue_draw()
+
+        b_del.connect("clicked", on_del)
         b_ok.connect("clicked", submit)
         ent.connect("activate", submit)
         dlg.present()
