@@ -842,9 +842,9 @@ kbd {
 .text-editor-pop {
   position: absolute;
   z-index: 25;
-  min-width: 240px;
+  min-width: 245px;
   max-width: 340px;
-  padding: 10px;
+  padding: 8px 10px 10px;
   border-radius: 10px;
   background: var(--bg-elev);
   border: 1px solid var(--border-strong);
@@ -853,6 +853,26 @@ kbd {
   flex-direction: column;
   gap: 8px;
   pointer-events: auto;
+}
+.text-editor-handle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  cursor: grab;
+  user-select: none;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.text-editor-handle:active {
+  cursor: grabbing;
+}
+.text-note-box.previewing {
+  border-color: var(--accent);
+  border-style: dashed;
+  box-shadow: 0 2px 10px rgba(99, 102, 241, 0.25);
 }
 .text-editor-pop textarea {
   width: 100%;

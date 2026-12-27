@@ -221,6 +221,7 @@ class PDFViewer:
         # Comments & persistent text notes
         self.comments: list[dict] = []
         self.text_notes: list[dict] = []
+        self._text_preview: dict | None = None
         self.on_texts_change = None
         self.get_text_defaults = lambda: ("#ef4444", 16)
         self.set_text_defaults = lambda _c, _s: None
@@ -528,6 +529,8 @@ class PDFViewer:
             # Persistent text notes
             for tn in self.text_notes:
                 if tn.get("page") == page_num:
+                    if self._text_preview and self._text_preview.get("replace") is tn:
+                        continue
                     draw_stroke(ctx, {
                         "tool": "text",
                         "text": tn.get("text", ""),
@@ -536,6 +539,17 @@ class PDFViewer:
                         "color": tn.get("color", "#ef4444"),
                         "size": tn.get("size", 16),
                     }, pw, ph, self.scale)
+
+            # Live preview while typing/editing text
+            if self._text_preview and self._text_preview.get("page") == page_num and self._text_preview.get("text"):
+                draw_stroke(ctx, {
+                    "tool": "text",
+                    "text": self._text_preview["text"],
+                    "x": self._text_preview["x"],
+                    "y": self._text_preview["y"],
+                    "color": self._text_preview["color"],
+                    "size": self._text_preview["size"],
+                }, pw, ph, self.scale)
 
             # Comment pins
             for c in self.comments_for_page(page_num):
@@ -769,7 +783,7 @@ class PDFViewer:
         dlg = Gtk.Window(
             title="Edit text on page" if existing else "Type on page",
             transient_for=top if isinstance(top, Gtk.Window) else None,
-            modal=True,
+            modal=False,
         )
         dlg.set_default_size(380, 160)
         dlg.set_resizable(False)
@@ -780,6 +794,25 @@ class PDFViewer:
         box.append(ent)
 
         opts_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        spin_sz = Gtk.SpinButton.new_with_range(10, 40, 1)
+        spin_sz.set_value(float(existing.get("size", def_size) if existing else def_size))
+
+        def refresh_preview(*_):
+            self._text_preview = {
+                "replace": existing,
+                "page": page_num,
+                "x": nx,
+                "y": ny,
+                "text": ent.get_text().strip(),
+                "color": cur_color[0],
+                "size": int(spin_sz.get_value()),
+            }
+            self.canvas.queue_draw()
+
+        def clear_preview(*_):
+            self._text_preview = None
+            self.canvas.queue_draw()
+
         for col in PEN_COLORS:
             sb = Gtk.Button()
             sb.set_size_request(24, 24)
@@ -787,15 +820,18 @@ class PDFViewer:
             prov = Gtk.CssProvider()
             prov.load_from_string(f"button {{ background: {col}; border-radius: 99px; min-width: 22px; min-height: 22px; padding: 0; }}")
             sb.get_style_context().add_provider(prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-            sb.connect("clicked", lambda _b, c=col: cur_color.__setitem__(0, c))
+            sb.connect("clicked", lambda _b, c=col: (cur_color.__setitem__(0, c), refresh_preview()))
             opts_row.append(sb)
         lbl_sz = Gtk.Label(label="Size:")
         lbl_sz.set_margin_start(8)
         opts_row.append(lbl_sz)
-        spin_sz = Gtk.SpinButton.new_with_range(10, 40, 1)
-        spin_sz.set_value(float(existing.get("size", def_size) if existing else def_size))
         opts_row.append(spin_sz)
         box.append(opts_row)
+
+        ent.connect("changed", refresh_preview)
+        spin_sz.connect("value-changed", refresh_preview)
+        dlg.connect("close-request", lambda *_: (clear_preview(), False)[1])
+        refresh_preview()
 
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         row.set_halign(Gtk.Align.END)

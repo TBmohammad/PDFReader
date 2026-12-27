@@ -1134,22 +1134,87 @@ function renderPageTexts(pageNum) {
 
 function openTextNoteEditor(note) {
   document.querySelectorAll('.text-editor-pop').forEach((el) => el.remove());
+  document.querySelectorAll('.text-note-box.previewing').forEach((el) => el.remove());
   const wrapper = pageWrappers[note.page - 1];
+  const st = pageStates.get(note.page);
   if (!wrapper) return;
+
+  let curColor = note.color || prefs.textColor || '#ef4444';
+  let curSize = Math.max(10, Math.min(40, Math.round(Number(note.size || prefs.textSize || 16))));
+
+  // Live on-page preview box matching the final rendered appearance
+  let previewEl = null;
+  const origNoteBox = note.id && st?.textsLayer
+    ? Array.from(st.textsLayer.querySelectorAll('.text-note-box')).find((b) => b.textContent === note.text)
+    : null;
+  if (origNoteBox) origNoteBox.style.visibility = 'hidden';
+
+  const updatePreview = (val) => {
+    if (!st?.textsLayer) return;
+    if (!val.trim()) {
+      if (previewEl) { previewEl.remove(); previewEl = null; }
+      return;
+    }
+    if (!previewEl) {
+      previewEl = document.createElement('div');
+      previewEl.className = 'text-note-box previewing';
+      previewEl.dir = 'auto';
+      previewEl.style.left = `${(note.x * 100).toFixed(2)}%`;
+      previewEl.style.top = `${(note.y * 100).toFixed(2)}%`;
+      previewEl.style.pointerEvents = 'none';
+      st.textsLayer.appendChild(previewEl);
+    }
+    previewEl.textContent = val.trim();
+    previewEl.style.color = curColor;
+    previewEl.style.fontSize = `${Math.max(9, Math.round(curSize * currentScale))}px`;
+  };
+
+  const cleanup = () => {
+    if (previewEl) { previewEl.remove(); previewEl = null; }
+    if (origNoteBox) origNoteBox.style.visibility = '';
+    pop.remove();
+  };
 
   const pop = document.createElement('div');
   pop.className = 'text-editor-pop';
   pop.style.left = `${(Math.min(0.65, Math.max(0.02, note.x)) * 100).toFixed(2)}%`;
-  pop.style.top = `${(Math.min(0.82, Math.max(0.02, note.y)) * 100).toFixed(2)}%`;
+  pop.style.top = `${(Math.min(0.82, Math.max(0.02, note.y + 0.05)) * 100).toFixed(2)}%`;
+
+  // Draggable header handle
+  const handle = document.createElement('div');
+  handle.className = 'text-editor-handle';
+  handle.innerHTML = '<span>⠿ Move · Live Preview</span>';
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const wr = wrapper.getBoundingClientRect();
+    const pr = pop.getBoundingClientRect();
+    const offX = e.clientX - pr.left;
+    const offY = e.clientY - pr.top;
+    handle.setPointerCapture(e.pointerId);
+    const onMove = (me) => {
+      const lx = Math.max(4, Math.min(wr.width - pr.width - 4, me.clientX - wr.left - offX));
+      const ly = Math.max(4, Math.min(wr.height - pr.height - 4, me.clientY - wr.top - offY));
+      pop.style.left = `${lx}px`;
+      pop.style.top = `${ly}px`;
+    };
+    const onUp = () => {
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', onUp);
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', onUp);
+  });
+  pop.appendChild(handle);
 
   const ta = document.createElement('textarea');
   ta.dir = 'auto';
   ta.value = note.text || '';
   ta.placeholder = 'Type text… (Enter or Save)';
-  let curColor = note.color || prefs.textColor || '#ef4444';
-  let curSize = Math.max(10, Math.min(40, Math.round(Number(note.size || prefs.textSize || 16))));
   ta.style.color = curColor;
   ta.style.fontSize = `${curSize}px`;
+  ta.addEventListener('input', () => updatePreview(ta.value));
   pop.appendChild(ta);
 
   const row1 = document.createElement('div');
@@ -1167,6 +1232,7 @@ function openTextNoteEditor(note) {
       swatchWrap.querySelectorAll('.swatch').forEach((b) => b.classList.remove('active'));
       sw.classList.add('active');
       saveTextDefaults(curColor, curSize);
+      updatePreview(ta.value);
     });
     swatchWrap.appendChild(sw);
   }
@@ -1177,11 +1243,14 @@ function openTextNoteEditor(note) {
   sizeInput.value = String(curSize);
   sizeInput.className = 'text-editor-size';
   sizeInput.title = 'Text size (px)';
-  sizeInput.addEventListener('change', () => {
+  sizeInput.addEventListener('input', () => {
     curSize = Math.max(10, Math.min(40, Math.round(Number(sizeInput.value) || 16)));
-    sizeInput.value = String(curSize);
     ta.style.fontSize = `${curSize}px`;
     saveTextDefaults(curColor, curSize);
+    updatePreview(ta.value);
+  });
+  sizeInput.addEventListener('change', () => {
+    sizeInput.value = String(curSize);
   });
   row1.appendChild(swatchWrap);
   row1.appendChild(sizeInput);
@@ -1221,30 +1290,31 @@ function openTextNoteEditor(note) {
         size: curSize,
       });
     }
-    pop.remove();
+    cleanup();
     renderPageTexts(note.page);
     flushSaveTexts();
   };
 
   bSave.addEventListener('click', save);
   bDel.addEventListener('click', () => {
+    cleanup();
     if (note.id) {
       textNotes = textNotes.filter((t) => t.id !== note.id);
       renderPageTexts(note.page);
       flushSaveTexts();
     }
-    pop.remove();
   });
   pop.addEventListener('pointerdown', (e) => e.stopPropagation());
   ta.addEventListener('keydown', (e) => {
     e.stopPropagation();
-    if (e.key === 'Escape') pop.remove();
+    if (e.key === 'Escape') cleanup();
     else if (e.key === 'Enter' && (e.ctrlKey || !e.shiftKey)) {
       e.preventDefault();
       save();
     }
   });
 
+  updatePreview(ta.value);
   wrapper.appendChild(pop);
   setTimeout(() => ta.focus(), 0);
 }
