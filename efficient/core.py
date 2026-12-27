@@ -62,6 +62,7 @@ class StateStore:
                 "accent": "en-GB",
                 "pageFilter": "normal",
                 "autoSpeak": False,
+                "popoverFontSize": 13,
             },
             "ai": dict(AI_DEFAULTS),
             "tts": dict(TTS_DEFAULTS),
@@ -103,6 +104,11 @@ class StateStore:
             for k, v in kwargs.items():
                 if k in ("theme", "accent", "pageFilter", "autoSpeak"):
                     self.data["prefs"][k] = v
+                elif k == "popoverFontSize":
+                    try:
+                        self.data["prefs"][k] = max(11, min(26, int(round(float(v)))))
+                    except Exception:
+                        pass
             self._save_unlocked()
 
     def get_recents(self) -> list[dict]:

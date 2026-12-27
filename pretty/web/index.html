@@ -47,6 +47,9 @@
           <button class="seg-btn" data-tool="eraser" title="Stroke eraser (E / 4)">
             <svg viewBox="0 0 24 24"><path d="M20 20H7L3 16c-.6-.6-.6-1.5 0-2.1l10-10c.6-.6 1.5-.6 2.1 0l6 6c.6.6.6 1.5 0 2.1L13 20"/><path d="M6 11l7 7"/></svg>
           </button>
+          <button class="seg-btn" data-tool="text" title="Type text on page (T / 6)">
+            <svg viewBox="0 0 24 24"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+          </button>
           <button class="seg-btn" data-tool="comment" title="Add comment / English essay note (C / 5)">
             <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           </button>
@@ -231,8 +234,15 @@
         </div>
       </div>
       <div id="pop-def-wrap" class="pop-def-wrap hidden">
-        <span id="pop-pos" class="pop-pos"></span>
-        <span id="pop-def" class="pop-def"></span>
+        <div class="pop-def-row">
+          <div class="pop-def-text">
+            <span id="pop-pos" class="pop-pos"></span>
+            <span id="pop-def" class="pop-def"></span>
+          </div>
+          <button id="btn-def-speak" class="ai-mini-btn" title="Listen to English definition">
+            <svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+          </button>
+        </div>
       </div>
       <div id="pop-fa" class="pop-fa hidden" dir="rtl"></div>
       <!-- On-demand AI Explain section (never called automatically) -->
@@ -309,6 +319,10 @@
               <input id="tts-page-pause" type="number" min="0" max="10" step="0.5" value="1" />
             </label>
           </div>
+          <label class="field">
+            <span>Translation Popup Text Size (px)</span>
+            <input id="pop-font-size" type="number" min="11" max="26" step="1" value="13" />
+          </label>
           <div id="tts-status-line" class="field-hint">Detecting engines…</div>
 
           <div class="menu-sep"></div>

@@ -134,6 +134,7 @@ const elPopPhonetic = $('pop-phonetic');
 const elPopDefWrap = $('pop-def-wrap');
 const elPopPos = $('pop-pos');
 const elPopDef = $('pop-def');
+const elBtnDefSpeak = $('btn-def-speak');
 const elPopFa = $('pop-fa');
 const elPopAiResult = $('pop-ai-result');
 const elPopAiModel = $('pop-ai-model');
@@ -766,7 +767,7 @@ function setTool(tool) {
   document.querySelectorAll('.seg-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tool === tool);
   });
-  if (tool === 'pen' || tool === 'highlight') {
+  if (tool === 'pen' || tool === 'highlight' || tool === 'text') {
     elDrawOptions.classList.remove('hidden');
     const isPen = tool === 'pen';
     elBtnNeatPen.classList.toggle('hidden', !isPen);
@@ -819,6 +820,11 @@ function attachDrawListeners(canvas, pageNum) {
 
     if (activeTool === 'comment') {
       createCommentAt(pageNum, pt.x, pt.y);
+      return;
+    }
+
+    if (activeTool === 'text') {
+      openInlineTextInput(pageNum, pt.x, pt.y);
       return;
     }
 
@@ -1010,12 +1016,77 @@ function distToSegmentSq(p, v, w) {
   return (p.x - (v.x + t * (w.x - v.x))) ** 2 + (p.y - (v.y + t * (w.y - v.y))) ** 2;
 }
 
+function openInlineTextInput(pageNum, nx, ny) {
+  const wrapper = pageWrappers[pageNum - 1];
+  if (!wrapper) return;
+  document.querySelectorAll('.page-text-input').forEach((el) => el.remove());
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'page-text-input';
+  input.placeholder = 'Type here… (Enter to place, Esc to cancel)';
+  input.dir = 'auto';
+  input.style.left = `${(Math.min(0.85, Math.max(0.02, nx)) * 100).toFixed(2)}%`;
+  input.style.top = `${(Math.min(0.92, Math.max(0.02, ny)) * 100).toFixed(2)}%`;
+  const fontPx = Math.max(12, Math.round((strokeSize === 2 ? 12 : strokeSize === 7 ? 20 : 15) * currentScale));
+  input.style.fontSize = `${fontPx}px`;
+  input.style.color = penColor;
+  wrapper.appendChild(input);
+  setTimeout(() => input.focus(), 0);
+
+  let committed = false;
+  const commit = (save) => {
+    if (committed) return;
+    committed = true;
+    const val = input.value.trim();
+    input.remove();
+    if (!save || !val) return;
+    const stroke = {
+      tool: 'text',
+      text: val,
+      x: Math.min(0.95, Math.max(0.02, nx)),
+      y: Math.min(0.96, Math.max(0.03, ny)),
+      color: penColor,
+      width: strokeSize,
+      points: [{ x: nx, y: ny }],
+      complete: true,
+    };
+    const arr = strokesByPage.get(pageNum) || [];
+    arr.push(stroke);
+    strokesByPage.set(pageNum, arr);
+    undoStack.push({ type: 'add', pageNum, stroke });
+    redoStack = [];
+    updateUndoRedoButtons();
+    redrawPageStrokes(pageNum);
+  };
+  input.addEventListener('keydown', (ev) => {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') { ev.preventDefault(); commit(true); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); commit(false); }
+  });
+  input.addEventListener('blur', () => commit(true));
+}
+
 function eraseAt(pageNum, pt) {
   const arr = strokesByPage.get(pageNum);
   if (!arr || !arr.length) return;
   const threshSq = 0.014 * 0.014;
   for (let i = arr.length - 1; i >= 0; i--) {
     const s = arr[i];
+    if (s.tool === 'text') {
+      const dx = pt.x - s.x;
+      const dy = pt.y - s.y;
+      const hit = (dx >= -0.02 && dx <= Math.max(0.14, (s.text || '').length * 0.011) && dy >= -0.03 && dy <= 0.04);
+      if (hit) {
+        const [removed] = arr.splice(i, 1);
+        undoStack.push({ type: 'remove', pageNum, stroke: removed, index: i });
+        redoStack = [];
+        updateUndoRedoButtons();
+        redrawPageStrokes(pageNum);
+        break;
+      }
+      continue;
+    }
     const pts = s.points;
     let hit = false;
     for (let j = 0; j < pts.length - 1; j++) {
@@ -1112,6 +1183,22 @@ function redrawPageStrokes(pageNum) {
   const scaleFactor = currentScale * dpr;
 
   for (const s of arr) {
+    if (s.tool === 'text' && s.text) {
+      const basePx = s.width === 2 ? 12 : s.width === 7 ? 20 : 15;
+      const px = Math.round(basePx * scaleFactor);
+      ctx.save();
+      ctx.font = `600 ${px}px "Inter", "Vazirmatn", system-ui, sans-serif`;
+      ctx.fillStyle = s.color;
+      ctx.textBaseline = 'top';
+      ctx.globalAlpha = 0.96;
+      const metrics = ctx.measureText(s.text);
+      ctx.fillStyle = 'rgba(255,255,255,0.68)';
+      ctx.fillRect(s.x * w - 3 * dpr, s.y * h - 2 * dpr, metrics.width + 6 * dpr, px * 1.25 + 4 * dpr);
+      ctx.fillStyle = s.color;
+      ctx.fillText(s.text, s.x * w, s.y * h);
+      ctx.restore();
+      continue;
+    }
     if (!s.points.length) continue;
     if (s.tool === 'pen' && s.ink) {
       drawInkStroke(ctx, s, w, h, scaleFactor);
@@ -2528,6 +2615,11 @@ elBtnAiExplain.addEventListener('click', async () => {
   }
 });
 
+elBtnDefSpeak.addEventListener('click', () => {
+  const txt = elPopDef.textContent.trim();
+  if (txt) speakText(txt, prefs.accent, false, elBtnDefSpeak, 'page');
+});
+
 elBtnAiSpeak.addEventListener('click', () => {
   const parts = [elPopAiEn.textContent.trim(), elPopAiNote.textContent.trim()].filter(Boolean);
   const full = parts.join(' ');
@@ -2663,6 +2755,7 @@ function openSettingsModal() {
   elTtsPageEngine.value = ttsConfig.pageEngine || 'auto';
   elTtsPiperModel.value = ttsConfig.piperModel || '';
   elTtsPagePause.value = String(ttsConfig.pagePause ?? 1);
+  $('pop-font-size').value = String(prefs.popoverFontSize ?? 13);
   renderTtsStatusLine();
 
   elAiKeyInput.value = '';
@@ -2737,6 +2830,13 @@ $('btn-save-settings').addEventListener('click', async () => {
       return showToast('Could not save Vocab settings.');
     }
   }
+  const popFontSize = Math.max(11, Math.min(26, Math.round(Number($('pop-font-size').value) || 13)));
+  prefs.popoverFontSize = popFontSize;
+  document.documentElement.style.setProperty('--pop-font-size', `${popFontSize}px`);
+  fetch('/api/prefs', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ popoverFontSize: popFontSize }),
+  }).catch(() => {});
   const ttsPayload = {
     wordEngine: elTtsWordEngine.value,
     pageEngine: elTtsPageEngine.value,
@@ -2868,6 +2968,7 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'p' || k === '3') setTool('pen');
   else if (k === 'e' || k === '4') setTool('eraser');
   else if (k === 'c' || k === '5') setTool('comment');
+  else if (k === 't' || k === '6') setTool('text');
   else if (k === 's') {
     const sel = window.getSelection()?.toString().trim();
     if (sel) speakText(sel, prefs.accent, false);
@@ -2891,6 +2992,9 @@ async function init() {
     const res = await fetch('/api/init');
     const data = await res.json();
     prefs = { ...prefs, ...(data.prefs || {}) };
+    if (prefs.popoverFontSize) {
+      document.documentElement.style.setProperty('--pop-font-size', `${prefs.popoverFontSize}px`);
+    }
     if (data.vocab) vocabConfig = data.vocab;
     if (data.ai) aiConfig = { ...aiConfig, ...data.ai };
     if (data.tts) ttsConfig = { ...ttsConfig, ...data.tts };

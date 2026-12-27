@@ -112,11 +112,27 @@ class PronouncePopover(Gtk.Popover):
             top.append(b)
         root.append(top)
 
-        # English dictionary definition
+        # English dictionary definition + audio playback
+        self._def_raw_text = ""
+        self.def_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.lbl_def = _make_label("", ["pop-def"], selectable=True)
-        self.lbl_def.set_max_width_chars(46)
-        self.lbl_def.set_visible(False)
-        root.append(self.lbl_def)
+        self.lbl_def.set_max_width_chars(44)
+        self.lbl_def.set_hexpand(True)
+        self.btn_def_listen = Gtk.Button.new_from_icon_name("audio-volume-high-symbolic")
+        self.btn_def_listen.add_css_class("mini-pill")
+        self.btn_def_listen.set_valign(Gtk.Align.START)
+        self.btn_def_listen.set_tooltip_text("Listen to English definition")
+        self.btn_def_listen.connect("clicked", self._on_def_listen)
+        self.def_row.append(self.lbl_def)
+        self.def_row.append(self.btn_def_listen)
+        self.def_row.set_visible(False)
+        root.append(self.def_row)
+
+        self._pop_font_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), self._pop_font_provider, Gtk.STYLE_PROVIDER_PRIORITY_USER
+        )
+        self.apply_popover_font_size(self.state.get_prefs().get("popoverFontSize", 13))
 
         # Persian translation
         self.lbl_fa = _make_label("", ["pop-fa"], xalign=1.0, selectable=True)
@@ -178,6 +194,18 @@ class PronouncePopover(Gtk.Popover):
         _copy_clipboard(self, self.text)
         self.on_toast("Copied")
 
+    def apply_popover_font_size(self, size):
+        try:
+            px = max(11, min(26, int(round(float(size)))))
+        except Exception:
+            px = 13
+        css = f".pop-def {{ font-size: {px}px; }} .pop-fa {{ font-size: {px + 0.5:.1f}px; }}"
+        self._pop_font_provider.load_from_string(css)
+
+    def _on_def_listen(self, *_):
+        if self._def_raw_text:
+            self.services.speak_async(self._def_raw_text, self.get_accent(), False, mode="page", tts_cfg=self.state.get_tts_config())
+
     def _on_ai_listen(self, *_):
         txt = " ".join(x for x in (self.ai_en_text, self.ai_note_text) if x)
         if txt:
@@ -216,6 +244,8 @@ class PronouncePopover(Gtk.Popover):
         self.text = clean
         self.add_word.set_sensitive(True)
         self.add_word.set_label("＋ Add to Vocab")
+        self._def_raw_text = ""
+        self.def_row.set_visible(False)
         self.ai_en_text = self.ai_note_text = self.ai_fa_text = ""
 
         self.lbl_word.set_text(clean)
@@ -259,9 +289,10 @@ class PronouncePopover(Gtk.Popover):
             self.lbl_phonetic.set_text(d["phonetic"])
             self.lbl_phonetic.set_visible(True)
         if d.get("definition"):
+            self._def_raw_text = d["definition"]
             pos = f"<i>{html.escape(d['partOfSpeech'])}</i>  " if d.get("partOfSpeech") else ""
             self.lbl_def.set_markup(pos + html.escape(d["definition"]))
-            self.lbl_def.set_visible(True)
+            self.def_row.set_visible(True)
         return False
 
     def _apply_fa(self, seq: int, t: dict):
@@ -683,6 +714,15 @@ class AISettingsDialog(Adw.Window):
         pause_row.append(self.spin_pause)
         body.append(pause_row)
 
+        fsize_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        fsize_lbl = _make_label("Translation popup text size (px)", ["field-lbl"], wrap=False)
+        fsize_lbl.set_hexpand(True)
+        fsize_row.append(fsize_lbl)
+        self.spin_pop_font = Gtk.SpinButton.new_with_range(11, 26, 1)
+        self.spin_pop_font.set_value(float(state.get_prefs().get("popoverFontSize", 13)))
+        fsize_row.append(self.spin_pop_font)
+        body.append(fsize_row)
+
         body.append(_make_label("Piper model (.onnx path, optional)", ["field-lbl"]))
         self.ent_piper = Gtk.Entry(text=tts_cfg["piperModel"])
         self.ent_piper.set_placeholder_text("Auto-detects ~/.local/share/piper/*.onnx")
@@ -821,6 +861,10 @@ class AISettingsDialog(Adw.Window):
                 return
         word_keys = [k for k, _ in self._WORD_ENGINE_OPTS]
         page_keys = [k for k, _ in self._PAGE_ENGINE_OPTS]
+        self.state.update_prefs(popoverFontSize=int(self.spin_pop_font.get_value()))
+        parent = self.get_transient_for()
+        if parent is not None and hasattr(parent, "popover"):
+            parent.popover.apply_popover_font_size(int(self.spin_pop_font.get_value()))
         self.state.update_tts_config(
             word_engine=word_keys[self.dd_word_eng.get_selected()],
             page_engine=page_keys[self.dd_page_eng.get_selected()],

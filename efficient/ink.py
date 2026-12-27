@@ -151,6 +151,29 @@ def _draw_variable_ink(ctx: cairo.Context, stroke: dict, w: float, h: float, sca
 
 
 def draw_stroke(ctx: cairo.Context, stroke: dict, w: float, h: float, scale: float):
+    if stroke.get("tool") == "text":
+        text = str(stroke.get("text") or "").strip()
+        if not text:
+            return
+        r, g, b = hex_to_rgb(stroke["color"])
+        sw = stroke.get("width", 4)
+        base_px = 12.0 if sw <= 2 else (20.0 if sw >= 7 else 15.0)
+        font_px = max(10.0, base_px * scale)
+        x = stroke["x"] * w
+        y = stroke["y"] * h
+        ctx.save()
+        ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(font_px)
+        ext = ctx.text_extents(text)
+        ctx.set_source_rgba(1.0, 1.0, 1.0, 0.72)
+        ctx.rectangle(x - 3.0, y - 2.0, ext.width + 6.0, font_px * 1.25 + 4.0)
+        ctx.fill()
+        ctx.set_source_rgba(r, g, b, 0.96)
+        ctx.move_to(x, y + font_px * 0.95)
+        ctx.show_text(text)
+        ctx.restore()
+        return
+
     pts = stroke.get("points")
     if not pts:
         return
@@ -190,7 +213,14 @@ def draw_stroke(ctx: cairo.Context, stroke: dict, w: float, h: float, scale: flo
 def erase_hit(strokes: list[dict], nx: float, ny: float) -> tuple[int, dict] | None:
     thresh_sq = 0.015 * 0.015
     for i in range(len(strokes) - 1, -1, -1):
-        pts = strokes[i]["points"]
+        s = strokes[i]
+        if s.get("tool") == "text":
+            dx = nx - s.get("x", 0.0)
+            dy = ny - s.get("y", 0.0)
+            if -0.02 <= dx <= max(0.14, len(s.get("text", "")) * 0.011) and -0.03 <= dy <= 0.04:
+                return i, strokes.pop(i)
+            continue
+        pts = s["points"]
         for j in range(len(pts) - 1):
             if dist_to_seg_sq(nx, ny, pts[j][0], pts[j][1], pts[j + 1][0], pts[j + 1][1]) <= thresh_sq:
                 return i, strokes.pop(i)

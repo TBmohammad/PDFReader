@@ -597,6 +597,10 @@ class PDFViewer:
             self._drag_mode = None
             self.on_create_comment(page_num, max(0.03, min(0.97, lx / pw)), max(0.05, min(0.97, ly / ph)))
             return
+        if self.tool == "text":
+            self._drag_mode = None
+            self.prompt_text_at(page_num, max(0.02, min(0.95, lx / pw)), max(0.03, min(0.96, ly / ph)))
+            return
         if self.tool == "select":
             self._drag_mode = "select"
             self.clear_selection()
@@ -676,7 +680,7 @@ class PDFViewer:
 
     def set_tool(self, tool: str):
         self.tool = tool
-        cursors = {"select": "text", "pen": "crosshair", "highlight": "crosshair", "eraser": "cell", "comment": "copy"}
+        cursors = {"select": "text", "pen": "crosshair", "highlight": "crosshair", "eraser": "cell", "text": "text", "comment": "copy"}
         self.canvas.set_cursor(Gdk.Cursor.new_from_name(cursors.get(tool, "default"), None))
         if tool != "select":
             self.clear_selection()
@@ -719,6 +723,49 @@ class PDFViewer:
         self.read_active = None
         self.read_done_by_page.clear()
         self.canvas.queue_draw()
+
+    def prompt_text_at(self, page_num: int, nx: float, ny: float):
+        top = self.canvas.get_root()
+        dlg = Gtk.Window(title="Type on page", transient_for=top if isinstance(top, Gtk.Window) else None, modal=True)
+        dlg.set_default_size(340, 110)
+        dlg.set_resizable(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(14); box.set_margin_bottom(14)
+        box.set_margin_start(16); box.set_margin_end(16)
+        ent = Gtk.Entry(placeholder_text="Type text to place on PDF…")
+        box.append(ent)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.set_halign(Gtk.Align.END)
+        b_cancel = Gtk.Button(label="Cancel")
+        b_ok = Gtk.Button(label="Place")
+        b_ok.add_css_class("suggested-action")
+        row.append(b_cancel); row.append(b_ok)
+        box.append(row)
+        dlg.set_content(box) if hasattr(dlg, "set_content") else dlg.set_child(box)
+
+        def submit(*_):
+            txt = ent.get_text().strip()
+            dlg.close()
+            if not txt:
+                return
+            stroke = {
+                "tool": "text",
+                "text": txt,
+                "x": nx,
+                "y": ny,
+                "color": self.pen_color,
+                "width": self.stroke_size,
+                "points": [(nx, ny)],
+            }
+            self.strokes_by_page.setdefault(page_num, []).append(stroke)
+            self.push_undo({"type": "add", "page": page_num, "stroke": stroke})
+            self.canvas.queue_draw()
+
+        b_cancel.connect("clicked", lambda *_: dlg.close())
+        b_ok.connect("clicked", submit)
+        ent.connect("activate", submit)
+        dlg.present()
+        ent.grab_focus()
 
     def push_undo(self, act: dict):
         self.undo_stack.append(act)

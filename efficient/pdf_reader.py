@@ -837,6 +837,7 @@ class ReaderWindow(Adw.ApplicationWindow):
             ("highlight", "format-text-highlight-symbolic", "Temporary highlighter (H / 2)"),
             ("pen", "document-edit-symbolic", "Temporary pen (P / 3)"),
             ("eraser", "edit-clear-symbolic", "Stroke eraser (E / 4)"),
+            ("text", "insert-text-symbolic", "Type text on page (T / 6)"),
             ("comment", "mail-unread-symbolic", "Add comment / English essay note (C / 5)"),
         ):
             b = Gtk.ToggleButton()
@@ -1869,6 +1870,8 @@ class ReaderWindow(Adw.ApplicationWindow):
             self._set_tool("eraser"); return True
         if name in ("c", "5"):
             self._set_tool("comment"); return True
+        if name in ("t", "6"):
+            self._set_tool("text"); return True
         if name == "s" and self.viewer.sel_text:
             if self._reading_active:
                 self.stop_reading(quiet=True)

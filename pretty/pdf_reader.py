@@ -233,6 +233,11 @@ class StateStore:
             for k in ("theme", "accent", "pageFilter", "autoSpeak"):
                 if k in prefs:
                     self.data["prefs"][k] = prefs[k]
+            if "popoverFontSize" in prefs:
+                try:
+                    self.data["prefs"]["popoverFontSize"] = max(11, min(26, int(round(float(prefs["popoverFontSize"])))))
+                except Exception:
+                    pass
             self._save_unlocked()
 
     def get_ai_config(self) -> dict:
