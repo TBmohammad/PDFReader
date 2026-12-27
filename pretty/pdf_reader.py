@@ -38,6 +38,8 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, WebKit
 APP_ID = "dev.local.PDFReader.pretty"
 APP_NAME = "PDFReader"
 BASE_DIR = Path(__file__).resolve().parent
+sys.path.append(str(BASE_DIR.parent))
+import vocab_client
 WEB_DIR = BASE_DIR / "web"
 CONFIG_DIR = Path.home() / ".config" / "pdfreader"
 STATE_FILE = CONFIG_DIR / "state.json"
@@ -737,13 +739,15 @@ class TTSEngine:
                     "phonetic": phonetic,
                     "partOfSpeech": part_of_speech,
                     "definition": definition,
+                    "example": defs[0].get("example", "") if definition else "",
                 }
         except Exception:
             result = {"ok": False}
         with self.define_lock:
             if len(self.define_cache) > 500:
                 self.define_cache.clear()
-            self.define_cache[clean] = result
+            if result["ok"]:
+                self.define_cache[clean] = result
         return result
 
     def translate_fa(self, text: str) -> dict:
@@ -776,7 +780,8 @@ class TTSEngine:
         with self.translate_lock:
             if len(self.translate_cache) > 500:
                 self.translate_cache.clear()
-            self.translate_cache[key] = result
+            if result["ok"]:
+                self.translate_cache[key] = result
         return result
 
     def ai_explain(self, text: str, cfg: dict) -> dict:
@@ -1079,7 +1084,7 @@ def make_handler(app_ref, state: StateStore, registry: FileRegistry, tts: TTSEng
 
         def _serve_pdf(self, fid: str, head_only: bool = False):
             path = registry.resolve(fid)
-            if not path or not os.path.isfile(path):
+            if not path or not os.path.isfile(path) or Path(path).resolve().is_relative_to(CONFIG_DIR.resolve()):
                 self.send_error(404)
                 return
             size = os.path.getsize(path)
@@ -1145,6 +1150,7 @@ def make_handler(app_ref, state: StateStore, registry: FileRegistry, tts: TTSEng
 
             if p == "/api/init":
                 snap = state.get_snapshot()
+                snap["vocab"] = vocab_client.settings()
                 snap["ttsStatus"] = tts.detect_engines(snap.get("tts"))
                 self._send_json(snap)
             elif p.startswith("/api/pdf/"):
@@ -1153,7 +1159,7 @@ def make_handler(app_ref, state: StateStore, registry: FileRegistry, tts: TTSEng
             elif p == "/api/file-info":
                 path = qs.get("path", [""])[0]
                 slot = int(qs.get("slot", ["1"])[0] or 1)
-                if not path or not os.path.isfile(path):
+                if not path or not os.path.isfile(path) or Path(path).resolve().is_relative_to(CONFIG_DIR.resolve()):
                     self._send_json({"ok": False, "error": "not-found"}, 404)
                     return
                 fid = registry.register(path)
@@ -1205,7 +1211,20 @@ def make_handler(app_ref, state: StateStore, registry: FileRegistry, tts: TTSEng
             p = parsed.path
             body = self._read_json()
 
-            if p == "/api/state":
+            if p in ("/api/vocab-config", "/api/vocab-add", "/api/vocab-check"):
+                host = f"127.0.0.1:{self.server.server_port}"
+                if self.headers.get("Host") != host or self.headers.get("Origin") != "http://" + host:
+                    return self._send_json({"ok": False}, 403)
+                if p == "/api/vocab-check":
+                    self._send_json(vocab_client.check(body.get("url", ""), body.get("key", "")))
+                elif p == "/api/vocab-config":
+                    error = vocab_client.configure(body.get("url", ""), body.get("key", ""))
+                    self._send_json({"error": error, "vocab": vocab_client.settings()})
+                else:
+                    message = vocab_client.add(tts, body.get("text", ""), body.get("en", ""),
+                                               body.get("fa", ""), body.get("note", ""))
+                    self._send_json({"message": message})
+            elif p == "/api/state":
                 path = body.get("path", "")
                 slot = int(body.get("slot", 1) or 1)
                 page = int(body.get("page", 1) or 1)

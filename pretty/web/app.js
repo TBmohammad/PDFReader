@@ -69,6 +69,7 @@ let commentSaveTimer = null;
 // Popover state
 let selectedText = '';
 let popRequestSeq = 0;
+let vocabConfig = {url: '', hasKey: false};
 let aiConfig = { baseUrl: '', model: '', reasoningEffort: '', hasApiKey: false };
 let ttsConfig = { wordEngine: 'auto', pageEngine: 'auto', piperModel: '', pagePause: 1.0 };
 let ttsStatus = { google: false, edge: false, piper: false, espeak: false };
@@ -2142,6 +2143,8 @@ function showPopoverForSelection(autoSpeak = false) {
   }
 
   selectedText = text.slice(0, 600);
+  $('pop-vocab').disabled = false;
+  $('pop-vocab').textContent = '＋ Add to Vocab';
   const range = sel.getRangeAt(0);
   const rect = range.getBoundingClientRect();
   if (!rect || (rect.width === 0 && rect.height === 0)) {
@@ -2600,7 +2603,62 @@ function renderTtsStatusLine() {
     ' — Optional: pipx install edge-tts | piper + .onnx in ~/.local/share/piper/';
 }
 
+async function vocabPost(action, payload) {
+  const response = await fetch('/api/vocab-' + action, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error('Vocab request failed');
+  return response.json();
+}
+
+$('pop-vocab').addEventListener('click', async () => {
+  const seq = popRequestSeq;
+  const button = $('pop-vocab');
+  button.disabled = true;
+  button.textContent = 'Adding…';
+  try {
+    const result = await vocabPost('add', {
+      text: selectedText, en: elPopAiEn.textContent, fa: elPopAiFa.textContent, note: elPopAiNote.textContent,
+    });
+    showToast(result.message);
+  } catch {
+    showToast('Could not add word. Check Vocab Settings.');
+  } finally {
+    if (seq === popRequestSeq) {
+      button.disabled = false;
+      button.textContent = '＋ Add to Vocab';
+    }
+  }
+});
+
+let vocabTest = 0;
+function resetVocabTest() {
+  vocabTest++;
+  $('vocab-status').textContent = '';
+  $('vocab-check').disabled = false;
+}
+for (const id of ['vocab-url', 'vocab-key']) $(id).addEventListener('input', resetVocabTest);
+$('vocab-check').addEventListener('click', async () => {
+  const request = ++vocabTest;
+  const status = $('vocab-status');
+  const button = $('vocab-check');
+  button.disabled = true;
+  status.textContent = 'Checking…';
+  try {
+    const result = await vocabPost('check', {url: $('vocab-url').value, key: $('vocab-key').value});
+    if (request === vocabTest) status.textContent = (result.ok ? '✓ ' : '⚠ ') + result.message;
+  } catch {
+    if (request === vocabTest) status.textContent = 'Could not check the key.';
+  } finally {
+    if (request === vocabTest) button.disabled = false;
+  }
+});
+
 function openSettingsModal() {
+  resetVocabTest();
+  $('vocab-url').value = vocabConfig.url;
+  $('vocab-key').value = '';
+  $('vocab-key').placeholder = vocabConfig.hasKey ? 'Saved · leave blank to keep' : 'Paste key from Vocab Settings';
   elTtsWordEngine.value = ttsConfig.wordEngine || 'auto';
   elTtsPageEngine.value = ttsConfig.pageEngine || 'auto';
   elTtsPiperModel.value = ttsConfig.piperModel || '';
@@ -2620,6 +2678,7 @@ function openSettingsModal() {
 }
 
 function closeSettingsModal() {
+  $('vocab-key').value = '';
   elSettingsModal.classList.add('hidden');
 }
 
@@ -2667,6 +2726,17 @@ elBtnClearKey.addEventListener('click', async () => {
 });
 
 $('btn-save-settings').addEventListener('click', async () => {
+  const url = $('vocab-url').value.trim();
+  const key = $('vocab-key').value.trim();
+  if (url !== vocabConfig.url || key) {
+    try {
+      const result = await vocabPost('config', {url, key});
+      if (result.error) return showToast(result.error);
+      vocabConfig = result.vocab;
+    } catch {
+      return showToast('Could not save Vocab settings.');
+    }
+  }
   const ttsPayload = {
     wordEngine: elTtsWordEngine.value,
     pageEngine: elTtsPageEngine.value,
@@ -2821,6 +2891,7 @@ async function init() {
     const res = await fetch('/api/init');
     const data = await res.json();
     prefs = { ...prefs, ...(data.prefs || {}) };
+    if (data.vocab) vocabConfig = data.vocab;
     if (data.ai) aiConfig = { ...aiConfig, ...data.ai };
     if (data.tts) ttsConfig = { ...ttsConfig, ...data.tts };
     if (data.ttsStatus) ttsStatus = { ...ttsStatus, ...data.ttsStatus };

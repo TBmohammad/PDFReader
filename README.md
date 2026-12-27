@@ -45,6 +45,12 @@ When you launch `PDFReader`, a clean chooser dialog lets you pick (or press `1` 
 - **Study Timer:** Stopwatch and 20 / 40 / 60-minute countdown presets + dedicated reset button.
 - **Reading Comfort:** Dark & Light themes, page filters (Normal / Warm / Dark), lazy thumbnail sidebar, drag-and-drop PDF opening, and Fullscreen (`F11`).
 
+## English Vocab Pro
+
+1. Sign in to your own Vocab account. In **Settings → PDFReader**, copy the API URL and generate a key. Each key stays active until individually revoked. The limit is 10 successful additions per account in any 60 seconds.
+2. In either PDFReader edition, open **Settings → Vocab**, paste the full URL (including `api.php?action=reader_add`) and key, select **Check key**, then save. Checks do not add words. Checking a key from the previous release enables Show and Copy in your account. Use HTTPS or localhost. Both editions share `~/.config/pdfreader/vocab.json` (mode 600). Clear the URL to disconnect locally or revoke the key on the site.
+3. Select a word or short phrase and click **＋ Add to Vocab**. Available translations, definitions, examples and any displayed AI explanation go to **My Custom Vocabulary**. No AI request is triggered by saving. If neither translation nor definition is available, retry or request an explanation first.
+
 ## Installation (Ubuntu / Debian)
 
 ### Requirements

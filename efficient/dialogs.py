@@ -1,5 +1,11 @@
 """Native GTK4 dialogs and popovers: Pronunciation/AI popover, floating Comment/Essay window, AI Settings."""
 
+import sys
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import vocab_client
+
 import html
 import re
 import threading
@@ -119,6 +125,10 @@ class PronouncePopover(Gtk.Popover):
         self.lbl_fa.set_visible(False)
         root.append(self.lbl_fa)
 
+        self.add_word = Gtk.Button(label="＋ Add to Vocab")
+        self.add_word.connect("clicked", self._add_word)
+        root.append(self.add_word)
+
         # AI result card
         self.ai_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
         self.ai_card.add_css_class("ai-card")
@@ -179,6 +189,24 @@ class PronouncePopover(Gtk.Popover):
             _copy_clipboard(self, txt)
             self.on_toast("Explanation copied")
 
+    def _add_word(self, button):
+        args = (self.services, self.text, self.ai_en_text, self.ai_fa_text, self.ai_note_text)
+        seq = self.seq
+        button.set_sensitive(False)
+        button.set_label("Adding…")
+
+        def done(message):
+            if seq == self.seq:
+                button.set_sensitive(True)
+                button.set_label("＋ Add to Vocab")
+            self.on_toast(message)
+            return False
+
+        def send():
+            GLib.idle_add(done, vocab_client.add(*args))
+
+        threading.Thread(target=send, daemon=True).start()
+
     def show_for(self, text: str, parent_widget: Gtk.Widget, x: float, y: float, auto_speak: bool = False):
         clean = re.sub(r"\s+", " ", (text or "").strip())[:600]
         if not clean:
@@ -186,6 +214,8 @@ class PronouncePopover(Gtk.Popover):
         self.seq += 1
         seq = self.seq
         self.text = clean
+        self.add_word.set_sensitive(True)
+        self.add_word.set_label("＋ Add to Vocab")
         self.ai_en_text = self.ai_note_text = self.ai_fa_text = ""
 
         self.lbl_word.set_text(clean)
@@ -615,7 +645,7 @@ class AISettingsDialog(Adw.Window):
 
         tv = Adw.ToolbarView()
         hb = Adw.HeaderBar()
-        hb.set_title_widget(Adw.WindowTitle(title="Settings", subtitle="Voice (TTS) & AI"))
+        hb.set_title_widget(Adw.WindowTitle(title="Settings", subtitle="Voice, Vocab & AI"))
         tv.add_top_bar(hb)
 
         scroll = Gtk.ScrolledWindow()
@@ -678,6 +708,27 @@ class AISettingsDialog(Adw.Window):
         sep.set_margin_bottom(4)
         body.append(sep)
 
+        self.vocab = vocab_client.settings()
+        body.append(_make_label("VOCAB · API URL", ["ai-badge"]))
+        self.v_url = Gtk.Entry(text=self.vocab["url"], placeholder_text="https://…/api.php?action=reader_add")
+        body.append(self.v_url)
+        body.append(_make_label("Vocab API key · Clear URL to disconnect", ["field-lbl"]))
+        self.v_key = Gtk.PasswordEntry()
+        self.v_key.set_property("placeholder-text", "Saved · leave blank to keep" if self.vocab["hasKey"] else "Paste key from Vocab Settings")
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.v_key.set_hexpand(True)
+        row.append(self.v_key)
+        self.v_check = Gtk.Button(label="Check key")
+        self.v_check.connect("clicked", self._check_vocab)
+        row.append(self.v_check)
+        body.append(row)
+        self.v_status = _make_label("", ["dim-label"])
+        self.v_status.set_max_width_chars(44)
+        body.append(self.v_status)
+        self.v_seq = 0
+        for field in (self.v_url, self.v_key):
+            field.connect("changed", self._reset_vocab)
+
         # ---- AI Settings ----
         body.append(_make_label("AI TUTOR (OPENAI-COMPATIBLE)", ["ai-badge"]))
 
@@ -733,12 +784,41 @@ class AISettingsDialog(Adw.Window):
 
         self.set_content(tv)
 
+    def _reset_vocab(self, *_):
+        self.v_seq += 1
+        self.v_status.set_text("")
+        self.v_check.set_sensitive(True)
+
+    def _check_vocab(self, button):
+        url, key = self.v_url.get_text(), self.v_key.get_text()
+        seq = self.v_seq
+        button.set_sensitive(False)
+        self.v_status.set_text("Checking…")
+
+        def done(result):
+            if seq == self.v_seq:
+                button.set_sensitive(True)
+                self.v_status.set_text(("✓ " if result["ok"] else "⚠ ") + result["message"])
+            return False
+
+        def test():
+            GLib.idle_add(done, vocab_client.check(url, key))
+
+        threading.Thread(target=test, daemon=True).start()
+
     def _on_clear(self, *_):
         self.state.update_ai_config(clear_key=True)
         self.on_toast("API key removed")
         self.close()
 
     def _on_save(self, *_):
+        if self.v_url.get_text() != self.vocab["url"] or self.v_key.get_text():
+            error = vocab_client.configure(self.v_url.get_text(), self.v_key.get_text())
+            if error:
+                self.v_url.grab_focus()
+                self.on_toast(error)
+                self.v_status.set_text(error)
+                return
         word_keys = [k for k, _ in self._WORD_ENGINE_OPTS]
         page_keys = [k for k, _ in self._PAGE_ENGINE_OPTS]
         self.state.update_tts_config(

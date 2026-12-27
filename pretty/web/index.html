@@ -130,7 +130,7 @@
         <button id="btn-fullscreen" class="icon-btn" title="Fullscreen (F11)">
           <svg id="ico-fs" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
         </button>
-        <button id="btn-settings" class="icon-btn" title="Settings (Voice &amp; AI)">
+        <button id="btn-settings" class="icon-btn" title="Settings (Voice, Vocab &amp; AI)">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
         <button id="btn-about" class="icon-btn" title="About PDFReader">
@@ -256,6 +256,7 @@
         <div id="pop-ai-note" class="pop-ai-note hidden"></div>
         <div id="pop-ai-fa" class="pop-ai-fa hidden" dir="rtl"></div>
       </div>
+      <button id="pop-vocab" class="ai-btn" style="margin-top:8px">＋ Add to Vocab</button>
       <div id="pop-ai-bar" class="pop-ai-bar">
         <button id="btn-ai-explain" class="ai-btn" title="Ask AI to explain in English & Persian (on demand)">
           <svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
@@ -310,6 +311,19 @@
           </div>
           <div id="tts-status-line" class="field-hint">Detecting engines…</div>
 
+          <div class="menu-sep"></div>
+          <div class="settings-section-title">Vocab</div>
+          <label class="field"><span>API URL</span>
+            <input id="vocab-url" type="url" placeholder="https://…/api.php?action=reader_add" />
+          </label>
+          <label class="field"><span>Vocab API key</span>
+            <div class="input-row">
+              <input id="vocab-key" type="password" autocomplete="off" />
+              <button id="vocab-check" class="ghost-btn small-btn" type="button">Check key</button>
+            </div>
+            <small id="vocab-status" role="status" class="field-hint"></small>
+            <small class="field-hint">Copy both from Vocab Settings. Clear URL to disconnect.</small>
+          </label>
           <div class="menu-sep"></div>
           <div class="settings-section-title">AI Tutor (OpenAI-compatible)</div>
           <label class="field">
@@ -482,7 +496,7 @@
       <button data-read="restart">Restart from this page</button>
       <button data-read="stop">Stop reading</button>
       <div class="menu-sep"></div>
-      <button data-read="settings">Voice &amp; AI settings…</button>
+      <button data-read="settings">Voice, Vocab &amp; AI settings…</button>
     </div>
 
     <!-- Subtle Toast -->

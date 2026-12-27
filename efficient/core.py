@@ -659,13 +659,15 @@ class Services:
                     if defs and defs[0].get("definition"):
                         pos, defn = m.get("partOfSpeech", ""), defs[0]["definition"]
                         break
-                res = {"ok": True, "word": entry.get("word", clean), "phonetic": phonetic, "partOfSpeech": pos, "definition": defn}
+                res = {"ok": True, "word": entry.get("word", clean), "phonetic": phonetic, "partOfSpeech": pos, "definition": defn,
+                       "example": defs[0].get("example", "") if defn else ""}
         except Exception:
             pass
         with self.cache_lock:
             if len(self.define_cache) > 500:
                 self.define_cache.clear()
-            self.define_cache[clean] = res
+            if res["ok"]:
+                self.define_cache[clean] = res
         return res
 
     def translate_fa(self, text: str) -> dict:
@@ -694,7 +696,8 @@ class Services:
         with self.cache_lock:
             if len(self.translate_cache) > 500:
                 self.translate_cache.clear()
-            self.translate_cache[key] = res
+            if res["ok"]:
+                self.translate_cache[key] = res
         return res
 
     @staticmethod
